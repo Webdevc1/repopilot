@@ -1,0 +1,138 @@
+"""A disposable copy of the repository where the agent is allowed to do anything.
+
+The user's repo is never touched: the agent edits a copy, and what comes back is a diff.
+Commands run inside Docker (no network, capped memory/CPU) when Docker is available.
+Otherwise they run as a local subprocess with a narrowed environment, a timeout, and no
+shell: pipes, redirects, `;`, `&&` and `$(...)` are refused, so a command is exactly one
+program with arguments.
+"""
+import difflib
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from ..repo.files import IGNORE_DIRS, iter_files, read_text
+
+BLOCKED = set(";|&><`$\n")
+ALLOWED_PROGRAMS = {"python", "python3", "pytest", "ls", "cat", "head", "tail", "grep", "find", "wc", "echo", "diff", "git"}
+
+
+class CommandRefused(ValueError):
+    pass
+
+
+def _snapshot(root):
+    return {p: read_text(Path(root) / p) for p in iter_files(root)}
+
+
+class Workspace:
+    def __init__(self, src, docker: bool | None = None, image: str = "python:3.11-slim", timeout: int = 120):
+        self.src = Path(src).resolve()
+        self.tmp = Path(tempfile.mkdtemp(prefix="repopilot-"))
+        self.root = self.tmp / "repo"
+        shutil.copytree(self.src, self.root, ignore=shutil.ignore_patterns(*IGNORE_DIRS, ".repopilot"))
+        self.original = _snapshot(self.root)
+        self.docker = shutil.which("docker") is not None if docker is None else docker
+        self.image = image
+        self.timeout = timeout
+
+    # -- files ---------------------------------------------------------------------------
+    def path(self, rel) -> Path:
+        p = (self.root / rel).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise ValueError(f"{rel} is outside the repository")
+        return p
+
+    def read(self, rel) -> str:
+        return read_text(self.path(rel))
+
+    def write(self, rel, text):
+        p = self.path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def changed_files(self):
+        now = _snapshot(self.root)
+        return sorted(p for p in set(now) | set(self.original) if now.get(p) != self.original.get(p))
+
+    def diff(self, exclude=()) -> str:
+        now = _snapshot(self.root)
+        out = []
+        for p in self.changed_files():
+            if p in exclude:
+                continue
+            a, b = self.original.get(p), now.get(p)
+            out.append(f"diff --git a/{p} b/{p}\n")
+            if a is None:
+                out.append("new file mode 100644\n")
+            if b is None:
+                out.append("deleted file mode 100644\n")
+            out.extend(difflib.unified_diff((a or "").splitlines(True), (b or "").splitlines(True),
+                                            fromfile="/dev/null" if a is None else f"a/{p}",
+                                            tofile="/dev/null" if b is None else f"b/{p}"))
+            if out and not out[-1].endswith("\n"):
+                out[-1] += "\n\\ No newline at end of file\n"
+        return "".join(out)
+
+    def apply_to(self, dest, files=None):
+        """Copy the agent's changes into another checkout (used by the pipeline after review)."""
+        dest = Path(dest)
+        for p in files or self.changed_files():
+            src = self.root / p
+            if src.exists():
+                (dest / p).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest / p)
+            elif (dest / p).exists():
+                (dest / p).unlink()
+
+    # -- commands ------------------------------------------------------------------------
+    def run(self, command: str, timeout: int | None = None):
+        """-> (exit_code, output). Output is stdout+stderr, trimmed to the last 6000 chars."""
+        timeout = timeout or self.timeout
+        if self.docker:
+            argv = ["docker", "run", "--rm", "--network", "none", "--memory", "2g", "--cpus", "2",
+                    "-v", f"{self.root}:/work", "-w", "/work", self.image, "sh", "-c", command]
+            env = None
+        else:
+            argv = self._local_argv(command)
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "PYTHONPATH": str(self.root),
+                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "LANG": "C.UTF-8"}
+            if os.name == "nt":                      # Windows needs these for Python and pytest to start
+                env.update(SYSTEMROOT=os.environ.get("SYSTEMROOT", ""), TEMP=str(self.tmp), TMP=str(self.tmp),
+                           USERPROFILE=str(self.tmp), PATHEXT=os.environ.get("PATHEXT", ""))
+        try:
+            p = subprocess.run(argv, cwd=self.root, env=env, capture_output=True, text=True, timeout=timeout)
+            out = (p.stdout + p.stderr)
+            return p.returncode, out[-6000:]
+        except subprocess.TimeoutExpired:
+            return 124, f"timed out after {timeout}s"
+        except FileNotFoundError as e:
+            return 127, f"command not found: {e.filename}"
+
+    def _local_argv(self, command):
+        if any(ch in BLOCKED for ch in command):
+            raise CommandRefused("shell operators (; | & > < ` $) are not allowed; run one command at a time")
+        argv = shlex.split(command)
+        if not argv:
+            raise CommandRefused("empty command")
+        prog = argv[0]
+        if prog not in ALLOWED_PROGRAMS:
+            raise CommandRefused(f"'{prog}' is not allowed here; allowed: {', '.join(sorted(ALLOWED_PROGRAMS))}")
+        if prog in ("python", "python3"):
+            return [sys.executable] + argv[1:]
+        if prog == "pytest":
+            return [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"] + argv[1:]
+        return argv
+
+    def close(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

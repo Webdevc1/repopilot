@@ -1,0 +1,82 @@
+"""Mine benchmark tasks from a repository's own git history.
+
+A commit that (a) looks like a bug fix, (b) changes 1-3 source files and (c) adds or changes
+tests becomes a task: the repo at the PARENT commit, the commit message as the issue, and the
+commit's test files as hidden tests. With validate=True a task is kept only if those tests
+fail before the fix and pass after it (exactly SWE-bench's FAIL_TO_PASS criterion).
+"""
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from ..agent.workspace import Workspace
+
+from .run import check_hidden
+from .tasks import Task
+
+FIX_WORDS = re.compile(r"\b(fix(es|ed)?|bug|crash|error|wrong|incorrect|broken|regression)\b", re.I)
+
+
+def _git(repo, *args, text=True):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=text, check=True).stdout
+
+
+def is_test(path):
+    name = path.rsplit("/", 1)[-1]
+    return path.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py") or "/tests/" in "/" + path)
+
+
+def _tree(repo, rev, max_bytes=300_000):
+    files = {}
+    for p in _git(repo, "ls-tree", "-r", "--name-only", rev).splitlines():
+        try:
+            data = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{p}"], capture_output=True, check=True).stdout
+        except subprocess.CalledProcessError:
+            continue
+        if len(data) <= max_bytes and b"\0" not in data[:1024]:
+            files[p] = data.decode("utf-8", "replace")
+    return files
+
+
+def candidate_commits(repo, max_commits=500):
+    log = _git(repo, "log", "--no-merges", f"-n{max_commits}", "--format=%H%x1f%P%x1f%s%x1f%b%x1e")
+    for rec in log.split("\x1e"):
+        parts = rec.strip("\n").split("\x1f")
+        if len(parts) < 4 or not parts[1] or " " in parts[1].strip():
+            continue                                     # root commit or merge
+        sha, parent, subject, body = parts[0].strip(), parts[1].strip(), parts[2], parts[3]
+        if not FIX_WORDS.search(subject + " " + body):
+            continue
+        changed = [l.split("\t")[-1] for l in _git(repo, "diff-tree", "--no-commit-id", "--name-status", "-r", sha).splitlines()]
+        tests = [p for p in changed if is_test(p)]
+        src = [p for p in changed if p.endswith(".py") and not is_test(p)]
+        if tests and 1 <= len(src) <= 3:
+            yield sha, parent, subject, body.strip(), src, tests
+
+
+def mine(repo, out_dir, max_tasks=20, validate=True, test_prefix="pytest -q"):
+    repo, out = Path(repo), Path(out_dir)
+    made = []
+    for sha, parent, subject, body, src, tests in candidate_commits(repo):
+        before = _tree(repo, parent)
+        hidden = {t: _git(repo, "show", f"{sha}:{t}") for t in tests}
+        task = Task(f"{repo.name}-{sha[:8]}", (subject + "\n\n" + body).strip(), f"{test_prefix} {' '.join(tests)}",
+                    hidden, files=before, solution={p: _git(repo, "show", f"{sha}:{p}") for p in src})
+        if validate:
+            tmp = Path(tempfile.mkdtemp())
+            task.materialize(tmp)
+            with Workspace(tmp, docker=False) as ws:
+                fails_before = not check_hidden(ws, task)[0]
+                for p, t in task.solution.items():
+                    ws.write(p, t)
+                passes_after = check_hidden(ws, task)[0]
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not (fails_before and passes_after):
+                continue
+        task.save(out / task.id)
+        made.append(task.id)
+        if len(made) >= max_tasks:
+            break
+    return made

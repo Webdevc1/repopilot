@@ -1,0 +1,5 @@
+numpy>=1.24
+pytest>=7
+# optional, only for `python -m repopilot scan-bench` comparisons:
+# bandit
+# semgrep
