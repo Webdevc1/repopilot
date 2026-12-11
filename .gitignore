@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.repopilot/
+.repopilot_cache/
+benchmarks/agent_run/
+mined_tasks/
+*.sarif
+evalset.jsonl

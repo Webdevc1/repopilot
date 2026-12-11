@@ -1,0 +1,146 @@
+# RepoPilot architecture
+
+```
+                 issue text
+                     |
+                     v
+  +-------------- pipeline.py ---------------+
+  |  agent (sandboxed copy)  ->  tests       |
+  |        |                       |         |
+  |   search/ + repo/        scan/ (changed  |
+  |   (find the code)         files only)    |
+  |        |                       |         |
+  |        +---->  PR description  <---------+
+  +------------------------------------------+
+                     |
+          optional: branch + commit + gh pr create
+```
+
+Every part that talks to a model goes through `llm.py`, one small OpenAI-compatible client
+(retries, a disk cache keyed on the full request so re-running an evaluation is free, token
+counts). Tests use `FakeLLM`, which replays scripted replies, so all 33 tests run offline.
+
+## 1. Code search (`repo/`, `search/`)
+
+**Chunking.** Python files are split with the `ast` module into functions, methods
+(`Class.method`) and classes, plus a "module" chunk for top-level code. Chunks follow the code's
+own structure, so a search result is always a complete function, never half of one. Other files
+are split into fixed-size line windows.
+
+**Three rankers, fused.**
+- BM25 over a code-aware tokenizer: `getUserByEmail` and `get_user_by_email` both become
+  `get user by email`, with light stemming.
+- Vector similarity: a built-in hashing embedder (no model needed), or a real embeddings model
+  when `REPOPILOT_EMBED_MODEL` is set.
+- Name match: query words that appear in the function or file name.
+
+The scores live on different scales, so they're combined with **reciprocal rank fusion**
+(`sum of weight / (k + rank)`), which only uses each ranker's ordering.
+
+**Repo map.** Definitions and references form a graph between files. PageRank over it ranks
+files by how central they are; the agent reads this map first, the way a new engineer skims the
+important files before a deep dive.
+
+## 2. Self-improving search (`ask/`)
+
+1. **Questions with known answers.** `evalset.py` makes them from docstrings (free, easy) or by
+   asking the model to write a question about a function without naming it (realistic, hard).
+   Each question is put in train (60%), dev (20%) or test (20%) by a hash of its id, so the split
+   never changes between runs.
+2. **Diagnosis.** `metrics.py` computes recall@k, MRR, nDCG and hit@1, and labels each miss as
+   a *ranking* failure (found, but too low) or a *retrieval* failure (not found at all).
+3. **Proposals.** `improve.py` tries:
+   - query expansions learned from misses: question words mapped to the identifier words of the
+     code that should have been found (e.g. `delete -> purge`), keeping only pairs that recur and
+     aren't too common;
+   - ranker weights and the fusion constant;
+   - with a model, query rewriting (several rewritten queries, or HyDE: search with a draft of
+     the code that would answer the question).
+4. **Promotion gate.** Candidates are scored on train; the best three go to dev; one is promoted
+   only if it beats the current setup on dev by a margin. The test split is used once, at the
+   end, for the reported number. Every run is appended to `.repopilot/improve_runs.jsonl` and the
+   winning settings are saved, so `search` and `ask` use them from then on.
+
+## 3. The coding agent (`agent/`)
+
+**Workspace.** The agent works on a temporary copy of the repo; the result is a unified diff.
+Commands run in Docker (`--network none`, memory and CPU caps) when Docker is installed.
+Otherwise they run as a plain subprocess: no shell, an allow-list of programs, a stripped
+environment and a timeout. Shell operators (`; | & > < $` and backquotes) are refused, so one command is one
+program. This local mode stops accidents, not a determined attacker; Docker is the real boundary.
+
+**Tools.** `repo_map`, `search`, `grep`, `list_files`, `read_file` (with line numbers),
+`edit`, `write_file`, `run`, `finish`.
+- `edit` replaces an exact block of text. If the model quoted it with slightly wrong
+  whitespace, it falls back to the most similar block of lines (90%+ similarity, ignoring
+  whitespace) and re-indents the replacement to match.
+- Any edit that would leave a `.py` file unparseable is rejected with the syntax error, so the
+  model fixes its edit instead of breaking the file.
+
+**Loop.** Each reply must be one JSON object: `{"thought", "tool", "args"}`. Plain JSON works with
+any OpenAI-compatible server, including small local models on ServeLLM. A reply that isn't valid
+JSON gets an error message back; three in a row ends the run.
+
+**Context compaction.** Old tool outputs make up most of the prompt and are rarely needed again.
+Past a size budget, all but the last few are replaced by a one-line stub.
+
+**Trajectories.** Every step (thought, tool, arguments, start of the output, time) is appended
+to a JSONL file, for debugging and for analysing failures across a benchmark run.
+
+**Best-of-n.** Several independent attempts (the first at temperature 0, the others sampled).
+The pick is an attempt that passes the tests, with the smallest diff winning ties.
+
+## 4. The vulnerability scanner (`scan/`)
+
+Static **taint analysis**: values from untrusted sources are tracked to dangerous sinks.
+- **Sources:** `request.args/form/json/...`, route parameters (Flask `<name>` but not
+  `<int:name>`; FastAPI parameters unless annotated `int`/`float`/`bool`), `sys.argv`, `input()`.
+- **Sinks:** SQL `execute`, `os.system`/`popen`, `subprocess` with `shell=True`, `eval`/`exec`,
+  `pickle`, unsafe `yaml.load`, `open`, `requests`/`urlopen`, `render_template_string`, `redirect`.
+- **Sanitizers:** `int()`, `shlex.quote`, `secure_filename`, `escape`, and others.
+
+The analysis walks each function's statements in order:
+- `if`/`try`/loop branches are analysed separately and merged;
+- taint flows through assignments, f-strings, `%` and `.format`, containers, and method calls;
+- imports are resolved, so `from subprocess import call as c` still counts as a sink.
+
+**Across functions and files.** Each function gets a *summary*: which parameters reach its
+return value, and which reach a sink. Summaries are recomputed until nothing changes (a
+fixpoint), so a route handler passing `request.form["x"]` to a helper in another file that
+builds SQL is caught. Each finding carries the full path, from source to sink, file:line by
+file:line.
+
+**Output.** Text, or SARIF 2.1.0, the format GitHub code scanning and IDEs read.
+
+**LLM steps.** `triage` gives the model the data-flow path plus the function and asks for a
+verdict. Static analysis can't see things like an allow-list check, so this removes false
+alarms. `suggest_fix` asks for a minimal patch, applies it to a copy, checks the syntax and
+**re-scans**: a fix counts as *verified* only if the finding is gone.
+
+**Known limits** (both visible in the held-out benchmark):
+- state stored on `self` in one method and used in another isn't tracked;
+- `if url not in ALLOWED: abort()` isn't understood as validation (triage's job).
+
+## 5. Benchmarks (`bench/`, `scan_bench.py`)
+
+**Agent tasks** are scored the way SWE-bench scores:
+1. the agent sees the repo and the issue;
+2. hidden tests are added only after it finishes;
+3. the task is *resolved* if they pass.
+
+`bench --check` verifies each task itself: the hidden tests must fail on the buggy code and pass
+with the reference fix.
+
+`mine.py` turns a repo's git history into more tasks. A commit becomes a task when:
+- it looks like a bug fix;
+- it touches 1-3 source files;
+- it changes tests;
+- its tests fail at the parent commit and pass at the commit (SWE-bench's FAIL_TO_PASS rule).
+
+`swebench.py` writes predictions in the official format, for the official Docker harness.
+
+**Scanner comparison.** `scan_bench.py` runs RepoPilot, Bandit and Semgrep (when installed) on
+code with `# expect: CWE-xx` labels and reports precision, recall and F1. A finding counts if it
+points at a labeled line, because each tool numbers CWEs differently. The held-out corpus in
+`benchmarks/scan_corpus` was written separately from `tests/scan_cases` (which the scanner was
+built against), so its numbers aren't tuned.

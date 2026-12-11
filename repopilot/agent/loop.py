@@ -1,0 +1,142 @@
+"""The agent loop: think, pick a tool, look at the result, repeat.
+
+Protocol: every model reply is ONE JSON object {"thought": ..., "tool": ..., "args": {...}}.
+Plain JSON (instead of a vendor's function-calling API) works with any OpenAI-compatible
+server, including ServeLLM and small local models.
+
+Context compaction: old tool outputs are the bulk of the prompt and rarely needed again, so
+once the conversation passes a size budget, all but the last few observations are replaced by
+a one-line stub. Every step is appended to a JSONL trajectory file for debugging and analysis.
+"""
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..llm import extract_json
+from .tools import Tools, describe_tools
+from .workspace import Workspace
+
+SYSTEM = """You are RepoPilot, an autonomous software engineer working in a copy of a Python repository.
+Your job: resolve the task below by editing the code. Work step by step:
+explore (repo_map, search, grep, read_file) -> make the smallest correct change (edit) -> run the tests (run) -> finish.
+Don't edit tests to make them pass. If a test command is given, run it before you finish.
+
+Tools:
+{tools}
+
+Reply with ONE JSON object and nothing else:
+{{"thought": "your reasoning", "tool": "<tool name>", "args": {{...}}}}"""
+
+
+@dataclass
+class AgentConfig:
+    max_steps: int = 30
+    temperature: float = 0.0
+    seed: int | None = None
+    context_budget: int = 60000          # characters of conversation before compaction
+    keep_recent: int = 6                 # observations kept verbatim
+    max_observation: int = 8000
+    max_tokens: int = 1500
+
+
+@dataclass
+class AgentResult:
+    finished: bool
+    summary: str
+    diff: str
+    steps: int
+    passed: bool | None = None
+    test_output: str = ""
+    usage: dict = field(default_factory=dict)
+    seconds: float = 0.0
+    trajectory: str | None = None
+
+
+def compact(messages, budget, keep_recent):
+    """Replace old observations with stubs until the conversation fits the budget."""
+    if sum(len(m["content"]) for m in messages) <= budget:
+        return messages
+    obs = [i for i, m in enumerate(messages) if m["role"] == "user" and m["content"].startswith("Observation")]
+    out = [dict(m) for m in messages]
+    for i in obs[:-keep_recent] if keep_recent else obs:
+        c = out[i]["content"]
+        if not c.startswith("Observation (elided"):
+            first = c.split("\n", 2)[1][:120] if "\n" in c else ""
+            out[i]["content"] = f"Observation (elided, {len(c)} chars): {first}"
+        if sum(len(m["content"]) for m in out) <= budget:
+            break
+    return out
+
+
+class Agent:
+    def __init__(self, llm, cfg: AgentConfig | None = None):
+        self.llm = llm
+        self.cfg = cfg or AgentConfig()
+
+    def solve(self, ws: Workspace, task: str, test_cmd: str | None = None, trajectory_path=None) -> AgentResult:
+        cfg, tools, t0 = self.cfg, Tools(ws), time.time()
+        usage0 = dict(getattr(self.llm, "usage", {}))
+        task_text = task + (f"\n\nTest command: {test_cmd}" if test_cmd else "")
+        messages = [{"role": "system", "content": SYSTEM.format(tools=describe_tools())},
+                    {"role": "user", "content": "Task:\n" + task_text}]
+        traj = open(trajectory_path, "a", encoding="utf-8") if trajectory_path else None
+        finished, summary, step, bad = False, "", 0, 0
+        try:
+            for step in range(1, cfg.max_steps + 1):
+                messages = compact(messages, cfg.context_budget, cfg.keep_recent)
+                reply = self.llm.chat(messages, temperature=cfg.temperature, max_tokens=cfg.max_tokens,
+                                      seed=None if cfg.seed is None else cfg.seed + step)
+                action = extract_json(reply)
+                messages.append({"role": "assistant", "content": reply})
+                if not action or "tool" not in action:
+                    bad += 1
+                    obs = 'error: reply with one JSON object like {"thought": "...", "tool": "read_file", "args": {"path": "x.py"}}'
+                    if bad >= 3:
+                        break
+                else:
+                    bad = 0
+                    tool, args = action.get("tool"), action.get("args") or {}
+                    obs = tools.call(tool, args)
+                    if tool == "finish" and not obs.startswith("error"):
+                        finished, summary = True, str(args.get("summary", ""))
+                if traj:
+                    traj.write(json.dumps({"step": step, "time": round(time.time() - t0, 2),
+                                           "thought": (action or {}).get("thought"), "tool": (action or {}).get("tool"),
+                                           "args": (action or {}).get("args"), "observation": obs[:2000]}) + "\n")
+                if finished:
+                    break
+                messages.append({"role": "user", "content": f"Observation (step {step}):\n{obs[:cfg.max_observation]}"})
+        finally:
+            if traj:
+                traj.close()
+        passed, test_out = None, ""
+        if test_cmd:
+            code, test_out = ws.run(test_cmd)
+            passed = code == 0
+        usage = {k: getattr(self.llm, "usage", {}).get(k, 0) - usage0.get(k, 0) for k in usage0}
+        return AgentResult(finished, summary, ws.diff(), step, passed, test_out, usage, round(time.time() - t0, 2),
+                           str(trajectory_path) if trajectory_path else None)
+
+
+def best_of_n(llm, repo, task, test_cmd=None, n=3, cfg: AgentConfig | None = None, traj_dir=None, keep=False,
+              stop_early=False):
+    """Run n independent attempts (different temperature/seed); pick one that passes the tests,
+    preferring the smallest diff. stop_early stops at the first passing attempt.
+    Returns (best_result, best_workspace_or_None, all_results)."""
+    base = cfg or AgentConfig()
+    attempts = []
+    for k in range(n):
+        c = AgentConfig(**{**base.__dict__, "temperature": 0.0 if k == 0 else 0.7, "seed": 1000 * (k + 1)})
+        ws = Workspace(repo)
+        path = Path(traj_dir) / f"attempt{k}.jsonl" if traj_dir else None
+        r = Agent(llm, c).solve(ws, task, test_cmd, path)
+        attempts.append((r, ws))
+        if r.passed and stop_early:
+            break
+    ranked = sorted(attempts, key=lambda a: (not a[0].passed, not a[0].finished, not a[0].diff, len(a[0].diff)))
+    best, best_ws = ranked[0]
+    for r, ws in attempts:
+        if ws is not best_ws or not keep:
+            ws.close()
+    return best, (best_ws if keep else None), [r for r, _ in attempts]
