@@ -246,6 +246,25 @@ The resolve rate depends on the connected model. `run_agent_bench.bat` runs all 
 
 `python -m repopilot bench --suite all` (and `-n 3` for best-of-3)
 
-| Model | Resolved (n=1) | Resolved (best of 3) | Avg steps | Tokens per task |
-| --- | --- | --- | --- | --- |
-| (your model) | | | | |
+| Model | Resolved (n=1) | Python | C++ | Avg steps | Tokens per task |
+| --- | --- | --- | --- | --- | --- |
+| qwen2.5-coder:7b (Ollama, Q4_K_M, 24k context, RTX 4060 Laptop 8 GB) | **3/16 (19%)** | 3/8 | 0/8 | 20.0 | 77,165 |
+
+Run on 23 Dec 2026 with `run_agent_bench.bat`: 53 minutes of agent time, with the model fully
+on the GPU (5.9 GB). Solved: paginate-off-by-one, leap-year-century, slugify-punctuation.
+Why the other 13 failed, from the saved trajectories:
+- **6 wrong fixes declared done.** The model's change passed the visible tests, so it finished,
+  and the hidden tests caught it. In cpp-average-overflow it kept the `int` sum, so the overflow
+  stayed. In cpp-bank-transfer-cross-file it patched `transfer()` but not `withdraw()`, whose
+  contract is written in the header.
+- **7 ran out of 30 steps, mostly repeating one failed action.** It sent the same refused edit
+  27 times (cpp-matrix-multiply: `x == {{1, 2}}` isn't valid C++, and the syntax check said so).
+  It tried 15 shell commands with `&&` or pipes, which the sandbox refuses (deep-merge-nested). It
+  sent 13 replies that weren't JSON (invoice-rounding-cross-file), and 14 edits whose text wasn't
+  in the file (cpp-lru-recency).
+- 2 of the 3 solved tasks also used all 30 steps: the fix came early, then the model wandered.
+- It edited visible tests in 3 tasks despite being told not to; scoring overwrites them with the
+  hidden tests, so this can't fake a pass.
+
+The harness worked on Windows throughout: g++ built every task, and the syntax check refused
+only edits that the compiler would also reject.

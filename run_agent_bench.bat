@@ -24,9 +24,10 @@ if errorlevel 1 (
 )
 
 echo Downloading qwen2.5-coder:7b (4.7 GB, only the first time)...
-ollama pull qwen2.5-coder:7b >> "%LOG%" 2>&1
+ollama pull qwen2.5-coder:7b
 if errorlevel 1 (
-    echo Could not download the model; see agent_bench_output.txt
+    echo Could not download the model.
+    echo Could not download the model. >> "%LOG%"
     goto :eof
 )
 REM A copy of the model with a 24k-token context window. Ollama's default is 4k on GPUs under
@@ -54,3 +55,4 @@ nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv >> "%LOG%" 2>&
 ollama ps >> "%LOG%" 2>&1
 echo === DONE %date% %time% === >> "%LOG%"
 echo Done. The score is in benchmarks\agent_run\summary.md
+pause
