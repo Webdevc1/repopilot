@@ -10,3 +10,4 @@ mined_tasks/
 evalset.jsonl
 check_output.txt
 agent_bench_output.txt
+benchmarks/agent_run_*/

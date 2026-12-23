@@ -36,6 +36,7 @@ def test_pipeline_blocks_new_vulnerability(tmp_path):
     repo = write(tmp_path / "r", APP)
     llm = FakeLLM([act("edit", path="web/app.py", old="    return 'hello ' + request.args.get('name', 'x')",
                        new="    os.system('echo ' + request.args.get('name', 'x'))\n    return 'ok'"),
+                   act("run", command="pytest -q"),
                    act("finish", summary="log the name")])
     r = run_pipeline(repo, "log visitor names", llm, "pytest -q", out_dir=tmp_path / "out", docker=False)
     assert r["passed"] and not r["ok"]

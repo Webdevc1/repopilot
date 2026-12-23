@@ -109,7 +109,7 @@ def extract_json(text: str):
     """The first JSON object in a reply (inside ```json fences or bare). None if there isn't one."""
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
     candidates = fenced + [text[m.start():] for m in re.finditer(r"\{", text)]
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)       # allow raw newlines inside strings: models write code that way
     for c in candidates:
         try:
             obj, _ = decoder.raw_decode(c.strip())

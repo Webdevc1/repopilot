@@ -35,7 +35,7 @@ def test_commands_are_restricted(tmp_path):
     with Workspace(repo, docker=False) as ws:
         code, out = ws.run("pytest -q")
         assert code == 1 and "1 failed" in out
-        for bad in ["pytest -q; rm -rf /", "cat x | sh", "echo $(whoami)", "curl http://x", "python -c 1 > f"]:
+        for bad in ["pytest -q; rm -rf /", "cat x | sh", "ls & sleep 9", "curl http://x", "python -c 1 > f", "pytest && rm x"]:
             with pytest.raises(CommandRefused):
                 ws.run(bad)
         with pytest.raises(ValueError):
@@ -49,7 +49,7 @@ def test_edit_exact_fuzzy_and_syntax_check(tmp_path):
         # wrong indentation in 'old' still matches, and the replacement is re-indented
         r = t.call("edit", {"path": "stats/mean.py", "old": "for x in xs:\n    total += x",
                             "new": "for x in xs:\n    total = total + x"})
-        assert "approximately" in r
+        assert "matched ignoring whitespace" in r and "re-indented" in r
         assert "    for x in xs:\n        total = total + x\n" in ws.read("stats/mean.py")
         r = t.call("edit", {"path": "stats/mean.py", "old": "return total / (len(xs) + 1)", "new": "return total / (len(xs) +"})
         assert r.startswith("error") and "invalid Python" in r

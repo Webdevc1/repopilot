@@ -31,6 +31,8 @@ def run_task(task, llm, cfg: AgentConfig | None = None, n=1, out_dir=None, docke
     traj = Path(out_dir) / "trajectories" / task.id if out_dir else None
     if traj:
         traj.mkdir(parents=True, exist_ok=True)
+        for old in traj.glob("attempt*.jsonl"):          # trajectories are appended to: start this run fresh
+            old.unlink()
     visible_cmd = None                    # the agent isn't told the hidden test command; it finds tests itself
     if n == 1:
         ws = Workspace(src, docker=docker)

@@ -18,7 +18,7 @@
 
 Every part that talks to a model goes through `llm.py`, one small OpenAI-compatible client
 (retries, a disk cache keyed on the full request so re-running an evaluation is free, token
-counts). Tests use `FakeLLM`, which replays scripted replies, so all 74 tests run offline.
+counts). Tests use `FakeLLM`, which replays scripted replies, so all 87 tests run offline.
 
 ## 1. Code search (`repo/`, `search/`)
 
@@ -68,20 +68,34 @@ important files before a deep dive.
 Commands run in Docker (`--network none`, memory and CPU caps) when Docker is running and the
 sandbox image (`docker/Dockerfile`: Python, pytest, g++, make, cmake) has been built.
 Otherwise they run as a plain subprocess: no shell, an allow-list of programs, a stripped
-environment and a timeout. Shell operators (`; | & > < $` and backquotes) are refused, so one command is one
-program. This local mode stops accidents, not a determined attacker; Docker is the real boundary.
+environment and a timeout. Commands are split the way a shell would split them, so quotes work
+(`python -c "a; b"` is one argument). `&&` runs steps in order, and every step must be allowed
+before the first one runs. Unquoted pipes, redirection and `;` are refused with a hint about what
+to do instead. This local mode stops accidents, not a determined attacker; Docker is the real
+boundary.
 
 **Tools.** `repo_map`, `search`, `grep`, `list_files`, `read_file` (with line numbers),
 `edit`, `write_file`, `run`, `finish`.
-- `edit` replaces an exact block of text. If the model quoted it with slightly wrong
-  whitespace, it falls back to the most similar block of lines (90%+ similarity, ignoring
-  whitespace) and re-indents the replacement to match.
+- `edit` replaces an exact block of text. If the model quoted it imperfectly, it tries the same
+  text ignoring every whitespace difference (a function quoted on one line still matches), then
+  the most similar block of lines (90%+ similarity). Line numbers copied from `read_file` are
+  dropped. In Python, a replacement with the wrong indentation is re-indented to fit, keeping
+  the first version that parses.
+- A file that doesn't exist gets "there is no file X; did you mean Y?" instead of an OS error.
 - Any edit that would leave a Python file unparseable, or add a parse error to a C/C++ file, is
   rejected with the error's line, so the model fixes its edit instead of breaking the file.
 
 **Loop.** Each reply must be one JSON object: `{"thought", "tool", "args"}`. Plain JSON works with
 any OpenAI-compatible server, including small local models on ServeLLM. A reply that isn't valid
-JSON gets an error message back; three in a row ends the run.
+JSON gets an error message back; three in a row ends the run. Raw newlines inside JSON strings
+are accepted, since models write code that way.
+
+**Guards for small models**, added after reading the first real run's trajectories:
+- the same action with the same result gets a warning from the second time, and the fifth time
+  ends the attempt (one model sent the same refused edit 27 times);
+- finishing straight after an edit, without running anything, is refused once;
+- when a test run passes after an edit, the model is reminded that it can finish;
+- `pytest` finding no tests (exit code 5) comes with a hint on how to check the fix instead.
 
 **Context compaction.** Old tool outputs make up most of the prompt and are rarely needed again.
 Past a size budget, all but the last few are replaced by a one-line stub.

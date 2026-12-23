@@ -88,8 +88,10 @@ def test_the_sandbox_runs_compilers_and_programs_built_in_it(tmp_path):
         assert (code, out.strip()) == (3, "hi from c++")
         with pytest.raises(CommandRefused):
             ws.run("/bin/sh -c ls")                                         # outside the workspace: still refused
+        code, out = ws.run("g++ -o hello2 hello.cpp && ./hello2")           # steps run in order
+        assert code == 3 and "hi from c++" in out
         with pytest.raises(CommandRefused):
-            ws.run("g++ hello.cpp && ./a.out")
+            ws.run("./hello | cat")
 
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")

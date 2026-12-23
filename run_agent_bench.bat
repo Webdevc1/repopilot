@@ -49,10 +49,26 @@ if "%SUITE%"=="python" (
     echo No C++ compiler: Python tasks only. >> "%LOG%"
 )
 
+REM Keep the previous run for comparison: benchmarks\agent_run becomes agent_run_1, agent_run_2, ...
+set "N=1"
+:slot
+if exist "benchmarks\agent_run_%N%" (
+    set /a N+=1
+    goto slot
+)
+if exist "benchmarks\agent_run" (
+    ren "benchmarks\agent_run" "agent_run_%N%"
+    echo The previous results were moved to benchmarks\agent_run_%N%
+)
+echo === MODELS ON THIS COMPUTER === >> "%LOG%"
+ollama list >> "%LOG%" 2>&1
+
 echo Running the agent on the %SUITE% suite. This takes a while; progress is in agent_bench_output.txt
 python -m repopilot bench --suite %SUITE% >> "%LOG%" 2>&1
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv >> "%LOG%" 2>&1
 ollama ps >> "%LOG%" 2>&1
+REM Unload the model now instead of after Ollama's 5-minute wait, to free the GPU and RAM.
+ollama stop repopilot-coder >> "%LOG%" 2>&1
 echo === DONE %date% %time% === >> "%LOG%"
 echo Done. The score is in benchmarks\agent_run\summary.md
 pause
