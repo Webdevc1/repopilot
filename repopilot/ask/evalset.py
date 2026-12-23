@@ -12,9 +12,11 @@ import json
 import random
 from pathlib import Path
 
-GENERATE_PROMPT = """Here is code from {path} in a Python project:
+from ..repo.files import DISPLAY, language
 
-```python
+GENERATE_PROMPT = """Here is code from {path} in a {lang} project:
+
+```{fence}
 {code}
 ```
 
@@ -49,7 +51,10 @@ def from_llm(index, llm, n=150, seed=0, min_lines=4):
     random.Random(seed).shuffle(pool)
     items = []
     for c in pool[:n]:
-        q = llm.chat([{"role": "user", "content": GENERATE_PROMPT.format(path=c.path, code=c.text[:4000])}],
+        lang = language(c.path)
+        prompt = GENERATE_PROMPT.format(path=c.path, code=c.text[:4000], lang=DISPLAY.get(lang, "software"),
+                                        fence=lang if lang in DISPLAY else "")
+        q = llm.chat([{"role": "user", "content": prompt}],
                      temperature=0, max_tokens=120).strip().strip('"')
         if q:
             items.append(_item(c, q, "llm"))

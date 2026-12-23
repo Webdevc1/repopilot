@@ -7,6 +7,7 @@ shell: pipes, redirects, `;`, `&&` and `$(...)` are refused, so a command is exa
 program with arguments.
 """
 import difflib
+import functools
 import os
 import shlex
 import shutil
@@ -25,6 +26,22 @@ class CommandRefused(ValueError):
     pass
 
 
+@functools.lru_cache(maxsize=1)
+def docker_available() -> bool:
+    """Docker is used only if its engine answers, not merely because the client is installed
+    (Docker Desktop installed but closed would otherwise make every test run fail).
+    REPOPILOT_DOCKER=0 or 1 overrides the check."""
+    forced = os.environ.get("REPOPILOT_DOCKER")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if shutil.which("docker") is None:
+        return False
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _snapshot(root):
     return {p: read_text(Path(root) / p) for p in iter_files(root)}
 
@@ -36,7 +53,7 @@ class Workspace:
         self.root = self.tmp / "repo"
         shutil.copytree(self.src, self.root, ignore=shutil.ignore_patterns(*IGNORE_DIRS, ".repopilot"))
         self.original = _snapshot(self.root)
-        self.docker = shutil.which("docker") is not None if docker is None else docker
+        self.docker = docker_available() if docker is None else docker
         self.image = image
         self.timeout = timeout
 

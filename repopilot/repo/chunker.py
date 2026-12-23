@@ -2,12 +2,19 @@
 
 Python is split along its syntax tree: one chunk per function, per method (named
 Class.method), per small class, plus the module-level code between them. A search result is
-then a whole function, never half of one. Other files are split into overlapping line windows.
+then a whole function, never half of one.
+
+C and C++ are split the same way through tree-sitter (see cfamily.py): functions, methods
+(Class::method, whether written inside the class or out of line), small classes and structs,
+and the code between them (includes, macros, globals). A doc comment right above a definition
+belongs to its chunk. Other files are split into overlapping line windows.
 """
 import ast
+import re
 from dataclasses import asdict, dataclass
 
-from .files import language
+from . import cfamily
+from .files import is_cfamily, language
 
 
 @dataclass
@@ -96,6 +103,58 @@ def chunk_python(path, source, max_lines=120):
     return sorted(chunks, key=lambda c: c.start)
 
 
+_TRIVIAL = re.compile(r"^\s*(#\s*(if|ifdef|ifndef|else|elif|elifdef|endif)\b.*|[{}();,\s]*|}\s*//.*|"
+                      r"(public|private|protected)\s*:|namespace\s*[\w:]*\s*\{?|extern\s+\"C\"\s*\{?)\s*$")
+
+
+def _runs(lines, covered, owner_of):
+    """Maximal runs of uncovered, non-blank-only lines that share an owner."""
+    run, out = [], []
+    for i in range(1, len(lines) + 2):
+        if i <= len(lines) and i not in covered and (not run or owner_of(i) == owner_of(run[0])):
+            run.append(i)
+            continue
+        if run and any(not _TRIVIAL.match(lines[j - 1]) for j in run):
+            out.append((run[0], run[-1], owner_of(run[0])))
+        run = [i] if i <= len(lines) and i not in covered else []
+    return out
+
+
+def chunk_cfamily(path, source, max_lines=120):
+    try:
+        defs = cfamily.definitions(cfamily.parse(path, source))
+    except cfamily.Unavailable:
+        return chunk_text(path, source)
+    lines = source.splitlines()
+    chunks, covered = [], set()
+    records = [d for d in defs if d.kind in ("class", "struct", "union", "enum")]
+    big = []
+    for d in records:
+        if any(d.start >= o.start and d.end <= o.end for o in records if o is not d and o.end - o.start + 1 <= max_lines):
+            continue                                  # nested inside a small record: already part of it
+        if d.end - d.start + 1 <= max_lines:
+            if not covered & set(range(d.start, d.end + 1)):
+                chunks.append(Chunk(path, d.start, d.end, "class", d.name, "\n".join(lines[d.start - 1:d.end]), d.doc))
+                covered.update(range(d.start, d.end + 1))
+        else:
+            big.append(d)
+    for d in defs:
+        if d.kind in ("function", "method") and d.has_body and d.start not in covered:
+            chunks += _windows(path, lines, d.start, d.end, d.kind, d.name, max_lines, d.doc)
+            covered.update(range(d.start, d.end + 1))
+
+    def owner_of(i):                                  # the innermost big class around line i, if any
+        inside = [d for d in big if d.start <= i <= d.end]
+        return min(inside, key=lambda d: d.end - d.start) if inside else None
+
+    for s, e, owner in _runs(lines, covered, owner_of):
+        if owner is None:
+            chunks += _windows(path, lines, s, e, "module", "", max_lines)
+        else:
+            chunks += _windows(path, lines, s, e, "class", owner.name, max_lines, owner.doc if s == owner.start else "")
+    return sorted(chunks, key=lambda c: c.start)
+
+
 def chunk_text(path, text, window=60, overlap=10):
     lines = text.splitlines()
     out, step = [], window - overlap
@@ -110,4 +169,9 @@ def chunk_text(path, text, window=60, overlap=10):
 
 
 def chunk_file(path, text, max_lines=120):
-    return chunk_python(path, text, max_lines) if language(path) == "python" else chunk_text(path, text)
+    lang = language(path)
+    if lang == "python":
+        return chunk_python(path, text, max_lines)
+    if is_cfamily(lang):
+        return chunk_cfamily(path, text, max_lines)
+    return chunk_text(path, text)
