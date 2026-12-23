@@ -853,7 +853,11 @@ class Analysis:
             return None
         k = self._deref(k)
         base = k.split(".")[0]
-        st = self.mem.get(k) or self.mem.get(base)
+        op = value.child_by_field_name("operator") if value.type == "field_expression" else None
+        through_pointer = op is not None and self.text(op) == "->"
+        # p->next read from a freed p is a use (reported where it happens), but the pointer it loads is
+        # another block, so only a struct held by value (s.f, a union member) shares the base's state.
+        st = self.mem.get(k) or (None if through_pointer else self.mem.get(base))
         if st is None and base not in self.locals and base in self.proj.globals:
             st = self.proj.global_mem.get(base)
         return st
@@ -906,8 +910,8 @@ class Analysis:
                 self.mem.pop(name, None)
         elif before is not None or (self._mem_of(v) is not None):
             self.mem[name] = before or self._mem_of(v)             # q = p, q = s.f, q = arr[i]: same block
-        elif v.type in _LITERALS or v.type == "identifier":
-            self.mem.pop(name, None)
+        elif v.type in _LITERALS or v.type in ("identifier", "field_expression"):
+            self.mem.pop(name, None)                                # n = n->next: another block
 
     # -- expressions
     def callee_name(self, call):

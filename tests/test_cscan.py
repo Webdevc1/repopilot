@@ -123,6 +123,13 @@ def test_storing_a_freed_pointer_is_not_using_it():
     assert cwes(code, "t.cpp") == [(11, "CWE-416")]
 
 
+def test_following_next_loads_another_block():
+    """free(n); n = n->next; reads freed memory once, but the next free() is of a different node."""
+    code = ('#include <stdlib.h>\nstruct node { struct node *next; };\nvoid f(struct node *n) {\n'
+            '  while (n) {\n    free(n);\n    n = n->next;\n  }\n}\n')
+    assert cwes(code) == [(6, "CWE-416")]
+
+
 def test_mismatched_release_of_a_member_allocated_in_the_constructor():
     code = ('#include <cstdlib>\n#include <cstring>\nclass Name {\n public:\n'
             '  Name(const char *s) { this->n = (char *)calloc(strlen(s) + 1, 1); }\n'
