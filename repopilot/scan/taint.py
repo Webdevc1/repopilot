@@ -1,4 +1,4 @@
-"""Taint analysis for Python: does untrusted input reach a dangerous call?
+"""Taint analysis for Python: does untrusted input reach a dangerous call? (C and C++: ctaint.py)
 
 For every function, we walk its statements in order and track which variables carry data that
 came from user input. Taint spreads through assignments, string building (+, %, f-strings,
@@ -373,6 +373,8 @@ class Scanner:
     @classmethod
     def from_path(cls, path):
         path = Path(path)
+        if path.is_file() and language(path) != "python":
+            return cls([])
         files = [path] if path.is_file() else [path / p for p in iter_files(path) if language(p) == "python"]
         base = path.parent if path.is_file() else path
         mods = []
@@ -429,4 +431,7 @@ class Scanner:
 
 
 def scan(path):
-    return Scanner.from_path(path).run()
+    """Findings for Python and C/C++ files under path."""
+    from .ctaint import scan_path
+    findings = Scanner.from_path(path).run() + scan_path(path)
+    return sorted(findings, key=lambda f: (f.file, f.line, f.cwe))
