@@ -42,6 +42,106 @@ open redirect).
 The scanner was built against these cases, so its perfect score here shows it works as designed,
 not how it generalizes. The held-out corpus above is the number to quote.
 
+## Scanner on C and C++: held-out corpus
+
+`python -m repopilot scan-bench --corpus benchmarks/scan_corpus_c --tools flawfinder`
+
+12 labeled vulnerabilities across 12 small programs (a CGI tool, a socket server, an image loader,
+a database client...), each with safe look-alikes. Measured in a Linux VM (Python 3.13,
+tree-sitter 0.27, Flawfinder 2.0.20).
+
+| Tool | Findings | Correct | False alarms | Missed | Precision | Recall | F1 | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| RepoPilot (taint analysis) | 14 | 12 | 2 | 0 | 0.86 | 1.00 | **0.92** | 0.02s |
+| Flawfinder (all findings) | 26 | 7 | 19 | 6 | 0.27 | 0.50 | 0.35 | 0.04s |
+| Flawfinder (level 3+) | 10 | 5 | 5 | 6 | 0.50 | 0.50 | 0.50 | 0.04s |
+
+RepoPilot false alarms: `cgi_ping.c:32` and `upload_server.cpp:21`. Both are calls guarded by a
+validation function (`valid_host()`, a `..` check) that static analysis can't prove safe; LLM
+triage (`scan --triage`) is the step meant for these. One finding has the right line but a
+different CWE: `plugins.c:6` (loading a library from a path in an environment variable) is
+labeled CWE-426 and reported as CWE-22.
+
+The first run scored F1 0.93: 15 findings, 13 counted correct. One of the 13 was a "double free"
+reported one line above the real use-after-free in `free_list.c` and counted only because the
+scorer allows one line of slack. It was a scanner bug (after `n = n->next`, `n` still counted as
+freed); it is fixed and covered by `test_following_next_loads_another_block`. That is the only
+change made after seeing these results, and the table above is after it.
+
+Flawfinder matches on risky function names, so it flags every `strcpy` and `system` whether or
+not the data is attacker-controlled, and it can't see bugs that aren't one call: a user path
+opened with `std::ifstream`, SQL built with `std::string`, a use after `free`.
+
+## Scanner on C and C++: development cases
+
+`python -m repopilot scan-bench --corpus tests/scan_cases_c --tools flawfinder`
+
+| Tool | Findings | Correct | False alarms | Missed | Precision | Recall | F1 | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| RepoPilot (taint analysis) | 31 | 31 | 0 | 0 | 1.00 | 1.00 | 1.00 | 0.02s |
+| Flawfinder (all findings) | 62 | 24 | 38 | 12 | 0.39 | 0.61 | 0.47 | 0.05s |
+| Flawfinder (level 3+) | 37 | 20 | 17 | 13 | 0.54 | 0.58 | 0.56 | 0.05s |
+
+As with Python, the scanner was built against these, so this shows it works as designed.
+
+## Scanner on C and C++: NIST Juliet test suite
+
+[Juliet 1.3 for C/C++](https://samate.nist.gov/SARD/test-suites/112) is NIST's standard set of
+small programs for testing static analyzers (read from the
+[arichardson/juliet-test-suite-c](https://github.com/arichardson/juliet-test-suite-c) mirror).
+Each test case has a `bad` function with the flaw and `good` functions without it. Eight CWEs:
+command injection (78), format string (134), relative and absolute path traversal (23, 36),
+double free (415), use after free (416), mismatched release such as `delete` on `malloc`
+memory (762) and `gets` (242).
+
+Scoring, per test case: **detected** if a finding with the case's CWE is inside a bad function,
+a **false alarm** if one is inside a good function. The last column counts cases where good
+code got a finding with any other CWE. Cases are split by a hash of their name: 30% dev (used
+while building the scanner) and 70% test, run once at the end.
+
+`python benchmarks/juliet.py <juliet folder> --split test --tools flawfinder`
+
+| CWE | Cases | Tool | Detected | False alarms | Recall | Precision | F1 | Good code flagged as another CWE |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 78 | 3,345 | RepoPilot | 3,345 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 78 | 3,345 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 3,345 |
+| 134 | 2,037 | RepoPilot | 2,037 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 134 | 2,037 | Flawfinder | 1,531 | 1,531 | 0.75 | 0.50 | 0.60 | 2,037 |
+| 23 | 1,692 | RepoPilot | 1,692 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 23 | 1,692 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 1,692 |
+| 36 | 1,650 | RepoPilot | 1,650 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 36 | 1,650 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 1,650 |
+| 415 | 662 | RepoPilot | 661 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 415 | 662 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 3 |
+| 416 | 327 | RepoPilot | 325 | 0 | 0.99 | 1.00 | 1.00 | 1 |
+| 416 | 327 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 16 |
+| 762 | 2,493 | RepoPilot | 2,493 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 762 | 2,493 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 25 |
+| 242 | 13 | RepoPilot | 13 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+| 242 | 13 | Flawfinder | 0 | 0 | 0.00 | - | 0.00 | 13 |
+| **all** | **12,219** | RepoPilot | **12,216** | **0** | **1.00** | **1.00** | **1.00** | 1 |
+| **all** | **12,219** | Flawfinder | 1,531 | 1,531 | 0.13 | 0.50 | 0.20 | 8,781 |
+
+The dev split (5,264 cases) scores 5,262 detected, 0 false alarms. RepoPilot took about two
+minutes for all 12,219 test cases.
+
+Read this with care:
+- **Juliet is generated from templates.** Each flaw comes in dozens of control- and data-flow
+  variants (`if (1)`, global flags, loops, function pointers, data passed through another file).
+  Splitting by case name keeps the same templates on both sides, so the held-out score shows the
+  scanner handles those variants; it does not mean real code scores 1.00. The hand-written corpus
+  above is the better guide for real code.
+- **The five misses** (3 test, 2 dev) are C++ classes that copy a pointer member through a
+  compiler-generated copy constructor or assignment operator (`no_copy_const`,
+  `no_assignment_op`, `operator_equals`), and `new_delete_array_class` variants 63 and 64, which
+  pass the data by pointer to a function in another file. The one other-CWE alarm is in
+  `operator_equals_01`'s good code.
+- **Flawfinder is a different kind of tool.** It lists risky calls for a person to review; it
+  doesn't follow data. On command injection it does flag the line `#define EXECL execl`, but that
+  line is outside every function, so function-level scoring can't credit it, and it can't tell bad
+  code from good. Its large last column is mostly low-level hints such as fixed-size buffers
+  (CWE-119/120) and `strlen` (CWE-126), which appear in good and bad code alike.
+
 ## Self-improving search
 
 `python benchmarks/search_improve_demo.py <folder>`, run on a copy of seven standard-library
