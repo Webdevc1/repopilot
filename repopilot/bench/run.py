@@ -10,11 +10,18 @@ from ..agent.workspace import Workspace
 
 
 def check_hidden(ws: Workspace, task):
-    """Drop the hidden tests into the workspace (overwriting anything the agent wrote there) and run them."""
+    """Drop the hidden tests into the workspace (overwriting anything the agent wrote there) and run them.
+    The test command may be several steps joined by ' && ' (configure, build, test); it comes from the
+    benchmark, not the model, and each step still runs as one plain command."""
     for p, text in task.hidden_tests.items():
         ws.write(p, text)
-    code, out = ws.run(task.test_cmd)
-    return code == 0, out
+    outs, steps = [], task.test_cmd.split(" && ")
+    for step in steps:
+        code, out = ws.run(step, timeout=ws.timeout if len(steps) == 1 else max(ws.timeout, 600))   # builds are slow
+        outs.append(out)
+        if code != 0:
+            break
+    return code == 0, "".join(outs)[-6000:]
 
 
 def run_task(task, llm, cfg: AgentConfig | None = None, n=1, out_dir=None, docker=None):

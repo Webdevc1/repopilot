@@ -127,8 +127,10 @@ def cmd_bench(a):
     from .agent.loop import AgentConfig
     from .bench.run import run_bench, self_check
     from .bench.swebench import write_predictions
+    from .bench.cpp_tasks import CPP_TASKS
     from .bench.tasks import BUILTIN, load_tasks
-    tasks = load_tasks(a.tasks) if a.tasks else BUILTIN
+    suites = {"python": BUILTIN, "cpp": CPP_TASKS, "all": BUILTIN + CPP_TASKS}
+    tasks = load_tasks(a.tasks) if a.tasks else suites[a.suite]
     if a.only:
         tasks = [t for t in tasks if t.id in a.only.split(",")]
     if a.check:
@@ -143,7 +145,7 @@ def cmd_bench(a):
 
 def cmd_mine(a):
     from .bench.mine import mine
-    made = mine(a.repo, a.out, max_tasks=a.max, validate=not a.no_validate)
+    made = mine(a.repo, a.out, max_tasks=a.max, validate=not a.no_validate, test_cmd=a.test_cmd)
     print(f"{len(made)} task(s) -> {a.out}")
 
 
@@ -182,12 +184,17 @@ def main(argv=None):
     s.add_argument("--tools", default="bandit,flawfinder,semgrep", help="other tools to compare against (comma-separated, or '')")
     s.set_defaults(fn=cmd_scan_bench)
     s = sub.add_parser("bench", help="run the agent on benchmark tasks"); s.add_argument("--tasks", help="folder of tasks (default: built-in)")
+    s.add_argument("--suite", choices=["python", "cpp", "all"], default="python",
+                   help="built-in tasks to run: the 8 Python ones, the 8 C++ ones (need g++, clang++ or MSVC), or all 16")
     s.add_argument("--only", help="comma-separated task ids"); s.add_argument("-n", type=int, default=1)
     s.add_argument("--max-steps", type=int, default=30); s.add_argument("--out", default="benchmarks/agent_run")
     s.add_argument("--predictions", help="also write SWE-bench predictions JSONL here")
     s.add_argument("--check", action="store_true", help="only verify the tasks themselves (no LLM)"); s.set_defaults(fn=cmd_bench)
     s = sub.add_parser("mine", help="mine benchmark tasks from git history"); s.add_argument("repo"); s.add_argument("--out", default="mined_tasks")
-    s.add_argument("--max", type=int, default=20); s.add_argument("--no-validate", action="store_true"); s.set_defaults(fn=cmd_mine)
+    s.add_argument("--max", type=int, default=20); s.add_argument("--no-validate", action="store_true")
+    s.add_argument("--test-cmd", help="how to run the tests (default: pytest on the commit's test files for Python; "
+                   "for C/C++ it is required, e.g. 'make test' or 'python run_tests.py')")
+    s.set_defaults(fn=cmd_mine)
 
     a = p.parse_args(argv)
     return a.fn(a) or 0

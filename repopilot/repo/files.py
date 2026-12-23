@@ -28,7 +28,7 @@ def is_cfamily(lang) -> bool:
 def main_language(paths) -> str:
     """Display name of the main language among these files: Python, C, C++ (C and C++ mixed -> C++)."""
     counts = Counter(language(p) for p in paths)
-    if counts["cpp"] or (counts["c"] and counts["c"] >= counts["python"]):
+    if counts["c"] + counts["cpp"] and counts["c"] + counts["cpp"] >= counts["python"]:
         return "C++" if counts["cpp"] else "C"
     return "Python"
 

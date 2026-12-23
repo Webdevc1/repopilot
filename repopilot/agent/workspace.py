@@ -19,7 +19,12 @@ from pathlib import Path
 from ..repo.files import IGNORE_DIRS, iter_files, read_text
 
 BLOCKED = set(";|&><`$\n")
-ALLOWED_PROGRAMS = {"python", "python3", "pytest", "ls", "cat", "head", "tail", "grep", "find", "wc", "echo", "diff", "git"}
+ALLOWED_PROGRAMS = {"python", "python3", "pytest", "ls", "cat", "head", "tail", "grep", "find", "wc", "echo", "diff", "git",
+                    # C and C++: compilers and build tools. They add no power `python` doesn't already have.
+                    "make", "cmake", "ctest", "ninja", "gcc", "g++", "cc", "c++", "clang", "clang++", "cl"}
+# Compiler settings passed through to commands (MSVC's cl needs INCLUDE/LIB from a developer prompt).
+COMPILER_ENV = ("CC", "CXX", "CFLAGS", "CXXFLAGS", "INCLUDE", "LIB", "LIBPATH")
+DEFAULT_IMAGE = "python:3.11-slim"
 
 
 class CommandRefused(ValueError):
@@ -47,14 +52,16 @@ def _snapshot(root):
 
 
 class Workspace:
-    def __init__(self, src, docker: bool | None = None, image: str = "python:3.11-slim", timeout: int = 120):
+    def __init__(self, src, docker: bool | None = None, image: str | None = None, timeout: int = 120):
         self.src = Path(src).resolve()
         self.tmp = Path(tempfile.mkdtemp(prefix="repopilot-"))
         self.root = self.tmp / "repo"
         shutil.copytree(self.src, self.root, ignore=shutil.ignore_patterns(*IGNORE_DIRS, ".repopilot"))
         self.original = _snapshot(self.root)
         self.docker = docker_available() if docker is None else docker
-        self.image = image
+        # The default image has Python but no C++ compiler; for C/C++ repos set REPOPILOT_DOCKER_IMAGE
+        # to an image with both (see README).
+        self.image = image or os.environ.get("REPOPILOT_DOCKER_IMAGE") or DEFAULT_IMAGE
         self.timeout = timeout
 
     # -- files ---------------------------------------------------------------------------
@@ -117,7 +124,8 @@ class Workspace:
         else:
             argv = self._local_argv(command)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "PYTHONPATH": str(self.root),
-                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "LANG": "C.UTF-8"}
+                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "LANG": "C.UTF-8", "TMPDIR": str(self.tmp)}
+            env.update({k: os.environ[k] for k in COMPILER_ENV if k in os.environ})
             if os.name == "nt":                      # Windows needs these for Python and pytest to start
                 env.update(SYSTEMROOT=os.environ.get("SYSTEMROOT", ""), TEMP=str(self.tmp), TMP=str(self.tmp),
                            USERPROFILE=str(self.tmp), PATHEXT=os.environ.get("PATHEXT", ""))
@@ -137,6 +145,9 @@ class Workspace:
         if not argv:
             raise CommandRefused("empty command")
         prog = argv[0]
+        built = self._built_program(prog)
+        if built:
+            return [built] + argv[1:]                       # ./build/test_ring: a program built in the workspace
         if prog not in ALLOWED_PROGRAMS:
             raise CommandRefused(f"'{prog}' is not allowed here; allowed: {', '.join(sorted(ALLOWED_PROGRAMS))}")
         if prog in ("python", "python3"):
@@ -144,6 +155,18 @@ class Workspace:
         if prog == "pytest":
             return [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"] + argv[1:]
         return argv
+
+    def _built_program(self, prog):
+        """A path to an executable file inside the workspace, or None. Bare names stay on the allow-list."""
+        if "/" not in prog and "\\" not in prog:
+            return None
+        try:
+            p = self.path(prog)
+        except ValueError:
+            return None
+        if os.name == "nt" and not p.suffix and p.with_suffix(".exe").is_file():
+            p = p.with_suffix(".exe")
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
 
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
