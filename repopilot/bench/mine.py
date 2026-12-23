@@ -86,17 +86,20 @@ def candidate_commits(repo, max_commits=500):
             yield sha, parent, subject, body.strip(), src, tests
 
 
-def mine(repo, out_dir, max_tasks=20, validate=True, test_prefix="pytest -q", test_cmd=None):
+def mine(repo, out_dir, max_tasks=20, validate=True, test_prefix="pytest -q", test_cmd=None, max_commits=500,
+         log=lambda msg: None):
     """test_cmd: how to run the tests. Default: pytest on the commit's test files, which only works
-    for Python; a C/C++ commit without a test_cmd is skipped."""
+    for Python; a C/C++ commit without a test_cmd is skipped. `log` hears why each candidate was kept or not."""
     repo, out = Path(repo), Path(out_dir)
     made = []
-    for sha, parent, subject, body, src, tests in candidate_commits(repo):
+    for sha, parent, subject, body, src, tests in candidate_commits(repo, max_commits):
         if test_cmd is None and any(is_cfamily(language(p)) for p in src + tests):
+            log(f"skip {sha[:8]}: C/C++ commit and no --test-cmd")
             continue
         before = _tree(repo, parent)
         existing = {t: _git(repo, "show", f"{sha}:{t}") for t in tests if _exists(repo, sha, t)}
         if not any(is_test(t) for t in existing):
+            log(f"skip {sha[:8]}: the commit only deletes tests")
             continue
         task = Task(f"{repo.name}-{sha[:8]}", (subject + "\n\n" + body).strip(),
                     test_cmd or f"{test_prefix} {' '.join(t for t in existing if is_test(t))}",
@@ -111,9 +114,12 @@ def mine(repo, out_dir, max_tasks=20, validate=True, test_prefix="pytest -q", te
                 passes_after = check_hidden(ws, task)[0]
             shutil.rmtree(tmp, ignore_errors=True)
             if not (fails_before and passes_after):
+                log(f"skip {sha[:8]}: " + ("tests already pass before the fix" if not fails_before
+                                           else "tests still fail with the fix"))
                 continue
         task.save(out / task.id)
         made.append(task.id)
+        log(f"task {task.id}: {subject[:70]}")
         if len(made) >= max_tasks:
             break
     return made

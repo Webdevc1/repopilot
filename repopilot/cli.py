@@ -150,7 +150,7 @@ def cmd_bench(a):
 
 def cmd_mine(a):
     from .bench.mine import mine
-    made = mine(a.repo, a.out, max_tasks=a.max, validate=not a.no_validate, test_cmd=a.test_cmd)
+    made = mine(a.repo, a.out, max_tasks=a.max, validate=not a.no_validate, test_cmd=a.test_cmd, log=print)
     print(f"{len(made)} task(s) -> {a.out}")
 
 
