@@ -234,8 +234,8 @@ commits the miner found 18 bug-fix candidates (a fix to 1-3 source files that al
 tests). With a CMake test command (`cmake -S . -B build && cmake --build build && ctest
 --test-dir build`) only the 2019-era commits can build at all, since older ones used a Makefile.
 One passed validation, with its tests failing before the fix and passing after it:
-`20fb601a` "Fix snapshot compaction bug". Validation took 14 minutes on 2 CPU cores, because it
-builds LevelDB and runs all 30 of its tests twice per candidate. One caveat: an earlier run, made
+`20fb601a` "Fix snapshot compaction bug". The whole run took 14 minutes on 2 CPU cores: each
+candidate that builds is compiled and runs all 30 of LevelDB's tests twice. One caveat: an earlier run, made
 while the machine was busy with other jobs, rejected the same commit, and I didn't capture why, so
 treat validation of a large test suite as possibly flaky under load.
 
