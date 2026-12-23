@@ -1,0 +1,49 @@
+# Runs the tests and the offline benchmarks on every push and pull request, on Linux and Windows.
+# Nothing here calls a language model: the agent tests use a scripted fake model.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.11"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt bandit flawfinder
+
+      - name: C++ compiler
+        run: g++ --version
+
+      - name: Tests
+        run: python -m pytest -q
+
+      - name: Benchmark tasks check themselves (8 Python, 8 C++)
+        run: python -m repopilot bench --suite all --check
+
+      - name: Scanner vs Bandit (held-out Python corpus)
+        run: python -m repopilot scan-bench --corpus benchmarks/scan_corpus --tools bandit
+
+      - name: Scanner vs Flawfinder (held-out C/C++ corpus)
+        run: python -m repopilot scan-bench --corpus benchmarks/scan_corpus_c --tools flawfinder
