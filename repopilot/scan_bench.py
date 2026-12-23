@@ -1,10 +1,13 @@
-"""Score the scanner against labeled code, side by side with Bandit and Semgrep (if installed).
+"""Score the scanner against labeled code, side by side with Bandit, Flawfinder and Semgrep (if installed).
 
-Labels are `# expect: CWE-xx` comments on vulnerable lines. Tools use different CWE numbers for
+Labels are `# expect: CWE-xx` (Python) or `// expect: CWE-xx` (C/C++) comments on vulnerable lines.
+Bandit only reads Python and Flawfinder only C/C++, so each runs where it applies. Tools use different CWE numbers for
 the same bug (Bandit files yaml.load under CWE-20, for example), so a finding counts as correct
 if it points at a labeled line (same file, within one line); CWE agreement is reported separately
 for RepoPilot. Duplicate findings on one line count once.
 """
+import csv
+import io
 import json
 import re
 import shutil
@@ -13,14 +16,23 @@ import sys
 import time
 from pathlib import Path
 
+from .repo.files import CODE, language
 from .scan.taint import scan
 
-LABEL = re.compile(r"#\s*expect:\s*(CWE-\d+(?:\s*,\s*CWE-\d+)*)")
+LABEL = re.compile(r"(?:#|//|/\*)\s*expect:\s*(CWE-\d+(?:\s*,\s*CWE-\d+)*)")
+
+
+def _code_files(folder):
+    return [f for f in sorted(Path(folder).rglob("*")) if f.is_file() and language(f) in CODE]
+
+
+def has_language(folder, langs):
+    return any(language(f) in langs for f in _code_files(folder))
 
 
 def labels(folder):
     out = set()
-    for f in sorted(Path(folder).rglob("*.py")):
+    for f in _code_files(folder):
         for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             m = LABEL.search(line)
             if m:
@@ -69,6 +81,21 @@ def run_bandit(folder, min_severity="LOW"):
     return out
 
 
+def run_flawfinder(folder, min_level=1):
+    """Flawfinder matches risky C/C++ function names (strcpy, system, printf, ...) and rates them 0-5."""
+    exe = _find("flawfinder")
+    if not exe:
+        return None
+    try:
+        p = subprocess.run([exe, "--csv", "--quiet", "--dataonly", f"--minlevel={min_level}", str(folder)],
+                           capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return None
+    base = Path(folder).resolve()
+    return {(Path(r["File"]).resolve().relative_to(base).as_posix(), int(r["Line"]))
+            for r in csv.DictReader(io.StringIO(p.stdout))}
+
+
 def run_semgrep(folder, config="p/python", timeout=120):
     """Registry configs like p/python need internet; pass a local rules file/folder to run offline."""
     exe = _find("semgrep")
@@ -86,17 +113,21 @@ def run_semgrep(folder, config="p/python", timeout=120):
     return {(Path(r["path"]).resolve().relative_to(base).as_posix(), r["start"]["line"]) for r in data.get("results", [])}
 
 
-def compare(folder, semgrep_config="p/python", tools=("bandit", "semgrep")):
+def compare(folder, semgrep_config="p/python", tools=("bandit", "flawfinder", "semgrep")):
     expected = labels(folder)
     rows = {}
     t = time.time()
     locs, with_cwe = run_repopilot(folder)
     rows["RepoPilot (taint analysis)"] = {**score(locs, expected), "seconds": time.time() - t,
                                          "cwe_agreement": len(with_cwe & expected) / max(len(locs & {(f, l) for f, l, _ in expected}), 1)}
-    for tool, name, fn in [("bandit", "Bandit (all findings)", lambda: run_bandit(folder)),
-                           ("bandit", "Bandit (medium+ severity)", lambda: run_bandit(folder, "MEDIUM")),
-                           ("semgrep", f"Semgrep ({semgrep_config})", lambda: run_semgrep(folder, semgrep_config))]:
-        if tool not in tools:
+    python, c = has_language(folder, {"python"}), has_language(folder, {"c", "cpp"})
+    for tool, name, fn, applies in [
+            ("bandit", "Bandit (all findings)", lambda: run_bandit(folder), python),
+            ("bandit", "Bandit (medium+ severity)", lambda: run_bandit(folder, "MEDIUM"), python),
+            ("flawfinder", "Flawfinder (all findings)", lambda: run_flawfinder(folder), c),
+            ("flawfinder", "Flawfinder (level 3+)", lambda: run_flawfinder(folder, 3), c),
+            ("semgrep", f"Semgrep ({semgrep_config})", lambda: run_semgrep(folder, semgrep_config), True)]:
+        if tool not in tools or not applies:
             continue
         t = time.time()
         found = fn()

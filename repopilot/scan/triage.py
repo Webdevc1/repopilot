@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 
 from ..llm import extract_json
+from ..repo import cfamily
+from ..repo.files import is_cfamily, language
 from .taint import scan
 
 TRIAGE_PROMPT = """You are a security reviewer. A static analyzer reports this possible vulnerability.
@@ -20,7 +22,7 @@ Data flow:
 {flow}
 
 Code ({file}):
-```python
+```{fence}
 {code}
 ```
 
@@ -35,17 +37,31 @@ Data flow:
 {flow}
 
 Code ({file}):
-```python
+```{fence}
 {code}
 ```
 
 Reply with JSON only: {{"old": "<exact lines to replace, copied from the code>", "new": "<replacement lines>",
-"explanation": "<one sentence>"}}. Prefer parameterized queries, argument lists instead of shell=True,
-allow-lists, os.path.basename / realpath checks, yaml.safe_load, ast.literal_eval."""
+"explanation": "<one sentence>"}}. {advice}"""
+
+ADVICE = {"python": "Prefer parameterized queries, argument lists instead of shell=True, allow-lists, "
+                    "os.path.basename / realpath checks, yaml.safe_load, ast.literal_eval.",
+          "c": "Prefer bounded copies (snprintf, strncpy with an explicit terminator), a constant format string "
+               "(printf(\"%s\", s)), execv with an argument array instead of system(), allow-lists and length "
+               "checks, prepared statements, and setting a pointer to NULL after free()."}
 
 
 def _context(root, finding, radius=25):
-    lines = (Path(root) / finding.file).read_text(encoding="utf-8").splitlines()
+    text = (Path(root) / finding.file).read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if is_cfamily(language(finding.file)):
+        try:
+            span = cfamily.enclosing_function(cfamily.parse(finding.file, text), finding.line)
+        except cfamily.Unavailable:
+            span = None
+        if span:
+            return "\n".join(lines[span[0] - 1:span[1]])
+        return "\n".join(lines[max(0, finding.line - radius):finding.line + radius])
     try:
         tree = ast.parse("\n".join(lines))
         for node in ast.walk(tree):
@@ -58,8 +74,11 @@ def _context(root, finding, radius=25):
 
 def _fields(root, f):
     flow = "\n".join(f"  {s.file}:{s.line}  {s.note}" for s in f.path)
+    lang = language(f.file)
+    c = is_cfamily(lang)
     return dict(title=f.title, cwe=f.cwe, sink=f.sink, function=f.function, file=f.file, line=f.line,
-                flow=flow, code=_context(root, f))
+                flow=flow, code=_context(root, f), fence="cpp" if c else "python",
+                advice=ADVICE["c" if c else "python"])
 
 
 def triage(finding, llm, root) -> dict:
@@ -86,11 +105,17 @@ def suggest_fix(finding, llm, root) -> dict:
         result["error"] = "the 'old' text does not appear exactly once"
         return result
     patched = text.replace(old, new)
-    try:
-        ast.parse(patched)
-    except SyntaxError as e:
-        result["error"] = f"fix is not valid Python: {e}"
-        return result
+    if is_cfamily(language(finding.file)):
+        before, after = cfamily.parse(finding.file, text).errors(), cfamily.parse(finding.file, patched).errors()
+        if after > before:
+            result["error"] = f"fix adds syntax errors ({before} -> {after})"
+            return result
+    else:
+        try:
+            ast.parse(patched)
+        except SyntaxError as e:
+            result["error"] = f"fix is not valid Python: {e}"
+            return result
     target.write_text(patched, encoding="utf-8")
     still = [f for f in scan(work) if f.file == finding.file and f.cwe == finding.cwe and f.function == finding.function]
     result["verified"] = not still
