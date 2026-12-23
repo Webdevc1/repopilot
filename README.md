@@ -75,6 +75,9 @@ python -m pytest -q
 
 Then copy `.env.example` to `.env` and fill in one provider (ServeLLM needs no key).
 `run_checks.bat` runs the tests and every offline benchmark and writes `check_output.txt`.
+`run_agent_bench.bat` runs the coding agent on the built-in tasks with a local model
+(`qwen2.5-coder:7b` through [Ollama](https://ollama.com), on your GPU) and writes the score to
+`benchmarks\agent_run\summary.md`.
 
 The C++ agent tasks need a C++ compiler: g++, clang++, or MSVC's `cl` from a Visual Studio
 developer prompt. Without one, those tests skip themselves. On Windows, one way to get g++ is
