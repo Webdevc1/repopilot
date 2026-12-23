@@ -134,9 +134,14 @@ def cmd_bench(a):
     if a.only:
         tasks = [t for t in tasks if t.id in a.only.split(",")]
     if a.check:
+        bad = 0
         for tid, before, after, out in self_check(tasks):
-            print(f"{'ok ' if (not before and after) else 'BAD'} {tid}  fails-before={not before} passes-with-fix={after}")
-        return
+            ok = not before and after
+            bad += not ok
+            print(f"{'ok ' if ok else 'BAD'} {tid}  fails-before={not before} passes-with-fix={after}")
+            if not ok:
+                print("    " + out.strip().replace("\n", "\n    ")[-1500:])
+        return 1 if bad else 0
     rows = run_bench(tasks, _llm(), AgentConfig(max_steps=a.max_steps), n=a.n, out_dir=a.out)
     print("\n" + (Path(a.out) / "summary.md").read_text())
     if a.predictions:

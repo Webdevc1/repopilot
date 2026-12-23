@@ -18,14 +18,15 @@
 
 Every part that talks to a model goes through `llm.py`, one small OpenAI-compatible client
 (retries, a disk cache keyed on the full request so re-running an evaluation is free, token
-counts). Tests use `FakeLLM`, which replays scripted replies, so all 33 tests run offline.
+counts). Tests use `FakeLLM`, which replays scripted replies, so all 74 tests run offline.
 
 ## 1. Code search (`repo/`, `search/`)
 
 **Chunking.** Python files are split with the `ast` module into functions, methods
-(`Class.method`) and classes, plus a "module" chunk for top-level code. Chunks follow the code's
-own structure, so a search result is always a complete function, never half of one. Other files
-are split into fixed-size line windows.
+(`Class.method`) and classes, plus a "module" chunk for top-level code. C and C++ files are split
+the same way with tree-sitter (section 6). Chunks follow the code's own structure, so a search
+result is always a complete function, never half of one. Other files are split into fixed-size
+line windows.
 
 **Three rankers, fused.**
 - BM25 over a code-aware tokenizer: `getUserByEmail` and `get_user_by_email` both become
@@ -74,8 +75,8 @@ program. This local mode stops accidents, not a determined attacker; Docker is t
 - `edit` replaces an exact block of text. If the model quoted it with slightly wrong
   whitespace, it falls back to the most similar block of lines (90%+ similarity, ignoring
   whitespace) and re-indents the replacement to match.
-- Any edit that would leave a `.py` file unparseable is rejected with the syntax error, so the
-  model fixes its edit instead of breaking the file.
+- Any edit that would leave a Python file unparseable, or add a parse error to a C/C++ file, is
+  rejected with the error's line, so the model fixes its edit instead of breaking the file.
 
 **Loop.** Each reply must be one JSON object: `{"thought", "tool", "args"}`. Plain JSON works with
 any OpenAI-compatible server, including small local models on ServeLLM. A reply that isn't valid
@@ -144,3 +145,44 @@ code with `# expect: CWE-xx` labels and reports precision, recall and F1. A find
 points at a labeled line, because each tool numbers CWEs differently. The held-out corpus in
 `benchmarks/scan_corpus` was written separately from `tests/scan_cases` (which the scanner was
 built against), so its numbers aren't tuned.
+
+## 6. C and C++
+
+**Parsing.** tree-sitter parses C and C++ without compiling, so it works on any checkout. It never
+runs the preprocessor, which causes most of its errors on real code, so annotation and export
+macros (`GUARDED_BY(mu)`, `LEVELDB_EXPORT`, `LUAI_FUNC`) are blanked in place first, keeping every
+line and column where it was. A `.h` file is parsed as both C and C++ and the grammar with fewer
+errors wins. On LevelDB this leaves 42 lines with parse errors out of 28,971.
+
+**Search and the repo map.** Definitions are functions, methods (`Class::method`), classes,
+structs, enums, typedefs and macros. Most C++ projects document a function on its declaration in
+the header, so that comment is carried over to the definition in the `.cc` file. Links in the
+repo map go only from a file to the headers it includes and those headers' implementation files,
+so a common name like `Get` doesn't tie unrelated files together.
+
+**The scanner** follows the same summary-and-fixpoint design as the Python one, with C's own
+problems:
+- Sources: `argv` (with `argc`), `getenv`, `fgets`/`recv`/`fread`/`scanf` into a buffer,
+  `std::cin`. Values carry labels, so a number read from input (`atoi`) is safe in a command but
+  not as an allocation size.
+- Data also moves through out-parameters (`void read(char *buf)`), pointer arithmetic,
+  references, struct fields, class members (constructor to destructor), globals and virtual calls
+  (resolved by the object's class).
+- Constant conditions are folded (`if (0)`, `const int OFF = 0`, a function that returns a
+  constant), and code after `return` or `exit()` is dead, so safe code isn't flagged for a path
+  that can't run.
+- **Memory.** Each pointer is allocated (by `malloc`, `new` or `new[]`) or freed. Using a freed
+  pointer is CWE-416, freeing it again is CWE-415, and releasing with the wrong function (`delete`
+  on `malloc` memory) is CWE-762. A helper that frees its argument is reported at the call.
+
+**The agent** gets C/C++-aware edit checks: tree-sitter can't fully parse every real file, so an
+edit is refused only if it adds parse errors. The sandbox allows compilers and build tools
+(`g++`, `clang++`, `cl`, `make`, `cmake`, `ctest`) and programs built inside the workspace.
+
+**Benchmarks.** Each built-in C++ task ships a small `run_tests.py` that finds a compiler (`$CXX`,
+g++, clang++ or MSVC), builds every `tests/test_*.cpp` with the sources and runs it, so the same
+task works on Linux and Windows. The miner recognizes C/C++ test files (`*_test.cc`, `tests/`),
+takes the project's test command (`make test`, or `configure && build && test` steps), and moves
+build-file changes (a test added to `CMakeLists.txt`) along with the hidden tests.
+`benchmarks/juliet.py` scores the scanner on NIST's Juliet suite function by function: a finding
+in a `bad` function is a detection, one in a `good` function is a false alarm.
