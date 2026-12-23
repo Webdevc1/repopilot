@@ -199,8 +199,11 @@ read.
 
 ## Coding agent
 
-`python -m repopilot bench --check`: all 8 built-in tasks are valid. Each task's hidden tests
-fail on the buggy code and pass with the reference fix.
+`python -m repopilot bench --suite all --check`: all 16 built-in tasks are valid. Each task's
+hidden tests fail on the buggy code and pass with the reference fix. CI checks this on Linux and
+Windows, and inside the Docker sandbox.
+
+Python tasks (`--suite python`, run with pytest):
 
 | Task | What's wrong |
 | --- | --- |
@@ -213,9 +216,35 @@ fail on the buggy code and pass with the reference fix.
 | lru-recency | `get` doesn't refresh recency |
 | invoice-rounding-cross-file | truncation instead of half-up rounding, across two files |
 
-The resolve rate depends on the connected model. Fill this in from your own runs:
+C++ tasks (`--suite cpp`, each built and run by its own `run_tests.py` with g++, clang++ or MSVC):
 
-`python -m repopilot bench` (and `-n 3` for best-of-3)
+| Task | What's wrong |
+| --- | --- |
+| cpp-ring-buffer-full | the oldest value isn't dropped once the buffer is full |
+| cpp-average-overflow | the sum is an `int` and overflows |
+| cpp-split-empty-fields | empty fields between separators are dropped |
+| cpp-lru-recency | `get` doesn't move the key to the front |
+| cpp-utf8-length | counts bytes instead of characters, and cuts characters in half |
+| cpp-matrix-multiply | indexes `b[j][k]` instead of `b[k][j]` |
+| cpp-trim-all-spaces | `std::out_of_range` on an empty or all-space string |
+| cpp-bank-transfer-cross-file | a transfer can overdraw; the fix spans two classes in two files |
+
+**Tasks mined from a real C++ project.** On [LevelDB](https://github.com/google/leveldb)'s 450
+commits the miner found 18 bug-fix candidates (a fix to 1-3 source files that also changes
+tests). With a CMake test command (`cmake -S . -B build && cmake --build build && ctest
+--test-dir build`) only the 2019-era commits can build at all, since older ones used a Makefile.
+One passed validation, with its tests failing before the fix and passing after it:
+`20fb601a` "Fix snapshot compaction bug". Validation took 14 minutes on 2 CPU cores, because it
+builds LevelDB and runs all 30 of its tests twice per candidate. One caveat: an earlier run, made
+while the machine was busy with other jobs, rejected the same commit, and I didn't capture why, so
+treat validation of a large test suite as possibly flaky under load.
+
+    python -m repopilot mine <leveldb clone> --out mined_tasks --test-cmd "cmake -S . -B build -DLEVELDB_BUILD_BENCHMARKS=OFF && cmake --build build -j2 && ctest --test-dir build"
+
+The resolve rate depends on the connected model. `run_agent_bench.bat` runs all 16 tasks with
+`qwen2.5-coder:7b` on Ollama (local GPU); fill in the table from your runs:
+
+`python -m repopilot bench --suite all` (and `-n 3` for best-of-3)
 
 | Model | Resolved (n=1) | Resolved (best of 3) | Avg steps | Tokens per task |
 | --- | --- | --- | --- | --- |
