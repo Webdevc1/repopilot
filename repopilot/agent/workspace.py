@@ -1,8 +1,8 @@
 """A disposable copy of the repository where the agent is allowed to do anything.
 
 The user's repo is never touched: the agent edits a copy, and what comes back is a diff.
-Commands run inside Docker (no network, capped memory/CPU) when Docker is available.
-Otherwise they run as a local subprocess with a narrowed environment, a timeout, and no
+Commands run inside Docker (no network, capped memory/CPU) when Docker is running and the
+sandbox image from docker/Dockerfile has been built. Otherwise they run as a local subprocess with a narrowed environment, a timeout, and no
 shell: pipes, redirects, `;`, `&&` and `$(...)` are refused, so a command is exactly one
 program with arguments.
 """
@@ -24,17 +24,23 @@ ALLOWED_PROGRAMS = {"python", "python3", "pytest", "ls", "cat", "head", "tail", 
                     "make", "cmake", "ctest", "ninja", "gcc", "g++", "cc", "c++", "clang", "clang++", "cl"}
 # Compiler settings passed through to commands (MSVC's cl needs INCLUDE/LIB from a developer prompt).
 COMPILER_ENV = ("CC", "CXX", "CFLAGS", "CXXFLAGS", "INCLUDE", "LIB", "LIBPATH")
-DEFAULT_IMAGE = "python:3.11-slim"
+# Built from docker/Dockerfile (Python, pytest, g++, make, cmake): docker build -t repopilot-sandbox docker
+DEFAULT_IMAGE = "repopilot-sandbox"
 
 
 class CommandRefused(ValueError):
     pass
 
 
-@functools.lru_cache(maxsize=1)
-def docker_available() -> bool:
-    """Docker is used only if its engine answers, not merely because the client is installed
-    (Docker Desktop installed but closed would otherwise make every test run fail).
+def sandbox_image() -> str:
+    return os.environ.get("REPOPILOT_DOCKER_IMAGE") or DEFAULT_IMAGE
+
+
+@functools.lru_cache(maxsize=4)
+def docker_available(image: str | None = None) -> bool:
+    """Docker is used only if its engine answers and the sandbox image has been built, not merely
+    because the client is installed (Docker Desktop installed but closed, or a plain Python image
+    without pytest or a compiler, would otherwise make every run fail).
     REPOPILOT_DOCKER=0 or 1 overrides the check."""
     forced = os.environ.get("REPOPILOT_DOCKER")
     if forced in ("0", "1"):
@@ -42,7 +48,10 @@ def docker_available() -> bool:
     if shutil.which("docker") is None:
         return False
     try:
-        return subprocess.run(["docker", "info"], capture_output=True, timeout=10).returncode == 0
+        if subprocess.run(["docker", "info"], capture_output=True, timeout=10).returncode != 0:
+            return False
+        return subprocess.run(["docker", "image", "inspect", image or sandbox_image()],
+                              capture_output=True, timeout=10).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -54,14 +63,13 @@ def _snapshot(root):
 class Workspace:
     def __init__(self, src, docker: bool | None = None, image: str | None = None, timeout: int = 120):
         self.src = Path(src).resolve()
-        self.tmp = Path(tempfile.mkdtemp(prefix="repopilot-"))
+        # resolve(): on Windows the temp folder can be a short 8.3 name (RUNNER~1) that resolves differently
+        self.tmp = Path(tempfile.mkdtemp(prefix="repopilot-")).resolve()
         self.root = self.tmp / "repo"
         shutil.copytree(self.src, self.root, ignore=shutil.ignore_patterns(*IGNORE_DIRS, ".repopilot"))
         self.original = _snapshot(self.root)
-        self.docker = docker_available() if docker is None else docker
-        # The default image has Python but no C++ compiler; for C/C++ repos set REPOPILOT_DOCKER_IMAGE
-        # to an image with both (see README).
-        self.image = image or os.environ.get("REPOPILOT_DOCKER_IMAGE") or DEFAULT_IMAGE
+        self.image = image or sandbox_image()
+        self.docker = docker_available(self.image) if docker is None else docker
         self.timeout = timeout
 
     # -- files ---------------------------------------------------------------------------
@@ -119,6 +127,8 @@ class Workspace:
         timeout = timeout or self.timeout
         if self.docker:
             argv = ["docker", "run", "--rm", "--network", "none", "--memory", "2g", "--cpus", "2",
+                    "-e", "PYTHONPATH=/work", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTEST_ADDOPTS=-p no:cacheprovider",
+                    *(["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"] if hasattr(os, "getuid") else []),
                     "-v", f"{self.root}:/work", "-w", "/work", self.image, "sh", "-c", command]
             env = None
         else:

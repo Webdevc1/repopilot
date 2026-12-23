@@ -47,3 +47,26 @@ jobs:
 
       - name: Scanner vs Flawfinder (held-out C/C++ corpus)
         run: python -m repopilot scan-bench --corpus benchmarks/scan_corpus_c --tools flawfinder
+
+  sandbox:
+    # The same task checks, with every command run inside the Docker sandbox image.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Build the sandbox image
+        run: docker build -t repopilot-sandbox docker
+
+      - name: Benchmark tasks check themselves inside Docker
+        env:
+          REPOPILOT_DOCKER: "1"
+        run: python -m repopilot bench --suite all --check

@@ -65,7 +65,8 @@ important files before a deep dive.
 ## 3. The coding agent (`agent/`)
 
 **Workspace.** The agent works on a temporary copy of the repo; the result is a unified diff.
-Commands run in Docker (`--network none`, memory and CPU caps) when Docker is installed.
+Commands run in Docker (`--network none`, memory and CPU caps) when Docker is running and the
+sandbox image (`docker/Dockerfile`: Python, pytest, g++, make, cmake) has been built.
 Otherwise they run as a plain subprocess: no shell, an allow-list of programs, a stripped
 environment and a timeout. Shell operators (`; | & > < $` and backquotes) are refused, so one command is one
 program. This local mode stops accidents, not a determined attacker; Docker is the real boundary.
