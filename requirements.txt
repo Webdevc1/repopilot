@@ -3,3 +3,6 @@ pytest>=7
 # optional, only for `python -m repopilot scan-bench` comparisons:
 # bandit
 # semgrep
+tree-sitter>=0.23
+tree-sitter-c>=0.23
+tree-sitter-cpp>=0.23

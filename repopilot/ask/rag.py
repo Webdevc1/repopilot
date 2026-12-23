@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
+from ..repo.files import main_language
 from ..search.index import RepoIndex, SearchConfig
 
 
@@ -20,9 +21,9 @@ class AskConfig(SearchConfig):
 
 
 REWRITE_PROMPTS = {
-    "multi": ("Rewrite this question about a Python codebase as 3 short search queries that use likely "
+    "multi": ("Rewrite this question about a {lang} codebase as 3 short search queries that use likely "
               "function, class or variable names. One query per line, no numbering.\n\nQuestion: {q}"),
-    "hyde": ("Write a short Python function that would implement or answer the following. Code only, "
+    "hyde": ("Write a short {lang} function that would implement or answer the following. Code only, "
              "no explanation.\n\n{q}"),
 }
 
@@ -36,8 +37,9 @@ Sources:
 {sources}"""
 
 
-def rewrite_queries(question, mode, llm):
-    reply = llm.chat([{"role": "user", "content": REWRITE_PROMPTS[mode].format(q=question)}], temperature=0, max_tokens=300)
+def rewrite_queries(question, mode, llm, lang="Python"):
+    prompt = REWRITE_PROMPTS[mode].format(q=question, lang=lang)
+    reply = llm.chat([{"role": "user", "content": prompt}], temperature=0, max_tokens=300)
     if mode == "multi":
         return [l.strip(" -*0123456789.").strip() for l in reply.splitlines() if l.strip()][:3]
     return [reply.strip()[:1500]]
@@ -47,7 +49,7 @@ def ranking(index: RepoIndex, question, cfg: AskConfig, llm=None, depth=50):
     """Chunk indices, best first."""
     queries = [question]
     if cfg.rewrite in REWRITE_PROMPTS and llm is not None:
-        queries += rewrite_queries(question, cfg.rewrite, llm)
+        queries += rewrite_queries(question, cfg.rewrite, llm, main_language(c.path for c in index.chunks))
     hits = [[i for i, s in index.rank(q, cfg)[:depth] if s > 0] for q in queries]   # score 0 = no match at all
     if len(hits) == 1:
         return hits[0]
