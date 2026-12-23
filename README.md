@@ -81,6 +81,10 @@ developer prompt. Without one, those tests skip themselves. On Windows, one way 
 `winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e`. Searching and scanning C/C++ need
 no compiler.
 
+The agent edits a copy of your repo and runs commands there. With Docker running and the sandbox
+image built (`docker build -t repopilot-sandbox docker`), those commands run in a container with
+no network; otherwise they run as plain processes with an allow-list of programs.
+
 ## Commands
 
 ```bat
