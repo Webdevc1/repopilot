@@ -3,13 +3,14 @@
 `edit` is the important one. Models often get whitespace slightly wrong when quoting the code
 they want to replace, so if the exact text isn't found we look for the closest block of lines
 (similarity >= 0.9 ignoring whitespace) and say which lines were replaced. Every edit to a
-.py file is syntax-checked and rolled back if it would break the file.
+Python, C or C++ file is syntax-checked and refused if it would break the file.
 """
 import ast
 import difflib
 import re
 
-from ..repo.files import iter_files, language
+from ..repo import cfamily
+from ..repo.files import DISPLAY, is_cfamily, iter_files, language
 from ..repo.symbols import RepoMap
 from ..search.index import RepoIndex, SearchConfig
 from .workspace import CommandRefused
@@ -22,7 +23,7 @@ SPECS = {
     "repo_map": ("Overview: the most important files and their classes/functions.", {}),
     "edit": ("Replace a block of text in a file. 'old' must match the current text (copy it exactly).", {"path": "file", "old": "text to replace", "new": "replacement"}),
     "write_file": ("Create or overwrite a whole file.", {"path": "file", "content": "full new content"}),
-    "run": ("Run ONE command in the repo, e.g. 'pytest -q' or 'python script.py'. No pipes or &&.", {"command": "the command"}),
+    "run": ("Run ONE command in the repo, e.g. 'pytest -q', 'python run_tests.py', 'make test' or 'ctest'. No pipes or &&.", {"command": "the command"}),
     "finish": ("Stop: you're done. Summarize what you changed and why.", {"summary": "what you did"}),
 }
 
@@ -35,14 +36,24 @@ def describe_tools():
     return "\n".join(lines)
 
 
-def _syntax_error(path, text):
-    if language(path) != "python":
-        return None
-    try:
-        ast.parse(text)
-        return None
-    except SyntaxError as e:
-        return f"line {e.lineno}: {e.msg}"
+def _syntax_error(path, text, before=None):
+    """Why `text` isn't valid code for `path`, or None. Python must parse. C and C++ are judged
+    against the file as it was (`before`): tree-sitter can't run the preprocessor, so real files
+    may already have a few parse errors, and an edit is refused only if it adds new ones."""
+    lang = language(path)
+    if lang == "python":
+        try:
+            ast.parse(text)
+            return None
+        except SyntaxError as e:
+            return f"invalid Python, line {e.lineno}: {e.msg}"
+    if is_cfamily(lang) and cfamily.available():
+        after = cfamily.parse(path, text).error_lines()
+        old = cfamily.parse(path, before).error_lines() if before else []
+        if len(after) > len(old):
+            new = sorted(set(after) - set(old)) or after
+            return f"invalid {DISPLAY[lang]}, syntax error near line {new[0]}"
+    return None
 
 
 def fuzzy_find(text, old, threshold=0.9):
@@ -147,17 +158,21 @@ class Tools:
                 repl += "\n"
             updated = "".join(lines[:m[0]]) + repl + "".join(lines[m[1]:])
             note = f" (matched approximately at lines {m[0] + 1}-{m[1]}, similarity {m[2]:.2f})"
-        err = _syntax_error(path, updated)
+        err = _syntax_error(path, updated, text)
         if err:
-            return f"error: edit not applied, it would make {path} invalid Python ({err})"
+            return f"error: edit not applied, it would make {path} {err}"
         self.ws.write(path, updated)
         self._index = None
         return f"edited {path}{note}"
 
     def t_write_file(self, path, content):
-        err = _syntax_error(path, content)
+        try:
+            before = self.ws.read(path)
+        except (OSError, ValueError):
+            before = None
+        err = _syntax_error(path, content, before)
         if err:
-            return f"error: not written, invalid Python ({err})"
+            return f"error: not written, {err}"
         self.ws.write(path, content)
         self._index = None
         return f"wrote {path} ({len(content.splitlines())} lines)"

@@ -14,19 +14,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..llm import extract_json
+from ..repo.files import iter_files, main_language
 from .tools import Tools, describe_tools
 from .workspace import Workspace
 
-SYSTEM = """You are RepoPilot, an autonomous software engineer working in a copy of a Python repository.
+SYSTEM = """You are RepoPilot, an autonomous software engineer working in a copy of a {lang} repository.
 Your job: resolve the task below by editing the code. Work step by step:
 explore (repo_map, search, grep, read_file) -> make the smallest correct change (edit) -> run the tests (run) -> finish.
-Don't edit tests to make them pass. If a test command is given, run it before you finish.
+Don't edit tests to make them pass. If a test command is given, run it before you finish.{hint}
 
 Tools:
 {tools}
 
 Reply with ONE JSON object and nothing else:
 {{"thought": "your reasoning", "tool": "<tool name>", "args": {{...}}}}"""
+
+_CFAMILY_HINT = ("\nTo find the tests, look for run_tests.py, a Makefile (make test), CMakeLists.txt (cmake -S . -B build, "
+                 "cmake --build build, then ctest --test-dir build) or a tests/ folder. A declaration in a header and "
+                 "its definition in a .c/.cpp file must stay in sync.")
+HINTS = {"C": _CFAMILY_HINT, "C++": _CFAMILY_HINT}
 
 
 @dataclass
@@ -78,7 +84,8 @@ class Agent:
         cfg, tools, t0 = self.cfg, Tools(ws), time.time()
         usage0 = dict(getattr(self.llm, "usage", {}))
         task_text = task + (f"\n\nTest command: {test_cmd}" if test_cmd else "")
-        messages = [{"role": "system", "content": SYSTEM.format(tools=describe_tools())},
+        lang = main_language(iter_files(ws.root))
+        messages = [{"role": "system", "content": SYSTEM.format(tools=describe_tools(), lang=lang, hint=HINTS.get(lang, ""))},
                     {"role": "user", "content": "Task:\n" + task_text}]
         traj = open(trajectory_path, "a", encoding="utf-8") if trajectory_path else None
         finished, summary, step, bad = False, "", 0, 0

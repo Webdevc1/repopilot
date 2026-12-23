@@ -128,6 +128,7 @@ def test_files_and_languages():
     assert language("CMakeLists.txt") == "config" and language("Makefile") == "make"
     assert main_language(["a.cc", "a.h", "setup.py"]) == "C++" and main_language(["x.py"]) == "Python"
     assert main_language(["m.c", "m.h"]) == "C"
+    assert main_language(["a.py", "b.py", "c.py", "ext/speed.cpp"]) == "Python"   # a Python package with one extension
 
 
 @pytest.fixture

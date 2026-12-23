@@ -18,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 
 from .agent.loop import AgentConfig, best_of_n
+from .repo.files import CODE, language
 from .scan.taint import scan
 
 
@@ -28,13 +29,13 @@ def _scan_signature(root, files):
 
 
 def security_check(ws):
-    changed = [p for p in ws.changed_files() if p.endswith(".py")]
+    changed = [p for p in ws.changed_files() if language(p) in CODE]
     if not changed:
         return {"changed_files": [], "new": [], "fixed": []}
     before_dir = Path(tempfile.mkdtemp(prefix="repopilot-before-"))
     try:
         for p, text in ws.original.items():
-            if p.endswith(".py"):
+            if language(p) in CODE:
                 (before_dir / p).parent.mkdir(parents=True, exist_ok=True)
                 (before_dir / p).write_text(text, encoding="utf-8")
         before = _scan_signature(before_dir, changed)
