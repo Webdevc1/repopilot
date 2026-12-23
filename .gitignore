@@ -8,3 +8,5 @@ benchmarks/agent_run/
 mined_tasks/
 *.sarif
 evalset.jsonl
+check_output.txt
+agent_bench_output.txt
