@@ -13,8 +13,10 @@ import ast
 import re
 from dataclasses import asdict, dataclass
 
+from pathlib import Path
+
 from . import cfamily
-from .files import is_cfamily, language
+from .files import is_cfamily, language, read_text
 
 
 @dataclass
@@ -120,11 +122,12 @@ def _runs(lines, covered, owner_of):
     return out
 
 
-def chunk_cfamily(path, source, max_lines=120):
-    try:
-        defs = cfamily.definitions(cfamily.parse(path, source))
-    except cfamily.Unavailable:
-        return chunk_text(path, source)
+def chunk_cfamily(path, source, max_lines=120, defs=None):
+    if defs is None:
+        try:
+            defs = cfamily.definitions(cfamily.parse(path, source))
+        except cfamily.Unavailable:
+            return chunk_text(path, source)
     lines = source.splitlines()
     chunks, covered = [], set()
     records = [d for d in defs if d.kind in ("class", "struct", "union", "enum")]
@@ -175,3 +178,28 @@ def chunk_file(path, text, max_lines=120):
     if is_cfamily(lang):
         return chunk_cfamily(path, text, max_lines)
     return chunk_text(path, text)
+
+
+def chunk_repo(root, paths, max_lines=120):
+    """Chunks for every file. In C and C++ the documentation usually sits on the declaration in the
+    header while the code is in the .cc file, so a definition without a doc comment of its own
+    gets the one from its declaration (matched by qualified name), as an IDE would show it."""
+    chunks, declared = [], {}
+    for path in paths:
+        text = read_text(Path(root) / path)
+        if is_cfamily(language(path)):
+            try:
+                defs = cfamily.definitions(cfamily.parse(path, text))
+            except cfamily.Unavailable:
+                defs = None
+            if defs is not None:
+                for d in defs:
+                    if d.doc and not d.has_body:
+                        declared.setdefault(d.name, d.doc)
+                chunks += chunk_cfamily(path, text, max_lines, defs)
+                continue
+        chunks += chunk_file(path, text, max_lines)
+    for c in chunks:
+        if not c.doc and c.kind in ("function", "method") and c.name in declared:
+            c.doc = declared[c.name]
+    return chunks

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ..repo.chunker import Chunk, chunk_file
-from ..repo.files import iter_files, read_text
+from ..repo.chunker import Chunk, chunk_repo
+from ..repo.files import iter_files
 from .bm25 import BM25
 from .dense import HashingEmbedder, make_embedder
 from .tokenize import tokenize
@@ -51,10 +51,7 @@ class RepoIndex:
 
     @classmethod
     def build(cls, root, max_lines: int = 120, llm=None):
-        chunks = []
-        for path in iter_files(root):
-            chunks += chunk_file(path, read_text(Path(root) / path), max_lines)
-        return cls(root, chunks, make_embedder(llm))
+        return cls(root, chunk_repo(root, iter_files(root), max_lines), make_embedder(llm))
 
     # ---------------- search ----------------
     def expand(self, tokens, cfg):

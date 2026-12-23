@@ -64,6 +64,39 @@ learned query expansions and query rewriting matter more. The unit test
 `test_improvement_loop_promotes_only_what_helps_on_dev` shows the expansion learner closing
 exactly that kind of vocabulary gap (`delete -> purge`).
 
+## Self-improving search on C and C++
+
+Same script and method, run on two well-known codebases cloned from GitHub:
+[LevelDB](https://github.com/google/leveldb) (C++, commit `2946558`, Nov 2026) and
+[Lua](https://github.com/lua/lua) (C, commit `febad3d`, Dec 2026). Measured in a Linux VM
+(Python 3.13, tree-sitter 0.27).
+
+`python benchmarks/search_improve_demo.py <leveldb> <lua>`
+
+| Codebase | Chunks | Questions (train / dev / test) | Test MRR | Test hit@1 | Test recall@5 |
+| --- | --- | --- | --- | --- | --- |
+| LevelDB (C++) | 1,525 | 293 (162 / 62 / 69) | 0.838 -> **0.914** | 75% -> **87%** | 94% -> 97% |
+| Lua (C) | 1,694 | 400 (236 / 87 / 77) | 0.625 -> **0.908** | 40% -> **84%** | 95% -> 97% |
+
+Read these with three caveats:
+- Round 1 on both codebases is the same change the loop made for Python: turning off the
+  name-match boost. That default is simply bad for docstring-style questions, so part of the gain
+  is fixing a default; later rounds (Lua: vector weight x0.5 twice) are smaller.
+- Docstring questions share words with the code, so they are easy; LLM-written questions
+  (`evalset --llm`) are the harder, more honest test.
+- The test splits are small (69 and 77 questions).
+
+Most C++ projects document a function on its declaration in the header, not on the definition
+in the .cc file. Carrying that comment over to the definition (matched by qualified name) raised
+LevelDB's documented definitions from 137 to 308.
+
+**Parsing real code.** tree-sitter never runs the preprocessor, so annotation and export macros
+(`GUARDED_BY(mu)`, `LEVELDB_EXPORT`, `LUAI_FUNC`) are blanked in place first. Lines left with
+parse errors: LevelDB 42 of 28,971 (0.14%), Lua 198 of 34,365 (0.58%, of which 111 are in the
+test file `ltests.c`). The rest are macros that take a type, like `cast(lua_State *, x)`, and
+`#if` inside an initializer list. tree-sitter recovers locally, so the surrounding code is still
+read.
+
 ## Coding agent
 
 `python -m repopilot bench --check`: all 8 built-in tasks are valid. Each task's hidden tests

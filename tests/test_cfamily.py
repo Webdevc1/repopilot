@@ -98,6 +98,13 @@ def test_annotation_and_export_macros_are_masked_in_place():
     assert {"DB", "DB::Remove", "Lock", "F"} <= {d.name for d in cfamily.definitions(p)}
 
 
+def test_export_macros_are_masked_only_before_a_declaration():
+    src = "LUAI_FUNC void luaE_step (lua_State *L);\nint handler = MY_FUNC;\n"
+    masked = cfamily.mask_annotations(src)
+    assert not masked.startswith("LUAI_FUNC") and "= MY_FUNC;" in masked
+    assert [d.name for d in cfamily.definitions(cfamily.parse("lstate.h", src))] == ["luaE_step"]
+
+
 def test_syntax_errors_are_counted_and_located():
     good = cfamily.parse("a.cpp", "int f(int x) {\n  return x + 1;\n}\n")
     bad = cfamily.parse("a.cpp", "int f(int x) {\n  return x + ;\n}\n")
@@ -126,7 +133,8 @@ def test_files_and_languages():
 @pytest.fixture
 def kv(tmp_path):
     files = {
-        "include/kv/store.h": "#pragma once\nclass Store {\n public:\n  void Put(int k, int v);\n  int Get(int k);\n};\n",
+        "include/kv/store.h": ("#pragma once\nclass Store {\n public:\n  /// Saves a value under its key.\n"
+                               "  void Put(int k, int v);\n  int Get(int k);\n};\n"),
         "src/store.cc": '#include "kv/store.h"\nvoid Store::Put(int k, int v) {}\nint Store::Get(int k) { return 0; }\n',
         "src/config.cc": ('#include <string>\n/// Parses the config file into key value pairs.\n'
                           'int ParseConfig(const std::string& text) { return text.size(); }\n'),
@@ -162,6 +170,13 @@ def test_search_finds_cpp_code(kv):
     idx = RepoIndex.build(kv)
     top = idx.search("parse the config file", SearchConfig(top_k=3))
     assert top[0].name == "ParseConfig" and top[0].doc.startswith("Parses the config file")
+
+
+def test_definitions_get_the_doc_comment_of_their_declaration(kv):
+    idx = RepoIndex.build(kv)
+    put = next(c for c in idx.chunks if c.name == "Store::Put" and c.path == "src/store.cc")
+    assert put.doc == "Saves a value under its key."
+    assert "Store::Put" in [c.name for c in idx.search("where do we save a value", SearchConfig(top_k=2))]
 
 
 def test_without_tree_sitter_cpp_falls_back_to_text(monkeypatch):
