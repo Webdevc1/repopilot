@@ -259,12 +259,25 @@ Why the other 13 failed, from the saved trajectories:
   contract is written in the header.
 - **7 ran out of 30 steps, mostly repeating one failed action.** It sent the same refused edit
   27 times (cpp-matrix-multiply: `x == {{1, 2}}` isn't valid C++, and the syntax check said so).
-  It tried 15 shell commands with `&&` or pipes, which the sandbox refuses (deep-merge-nested). It
-  sent 13 replies that weren't JSON (invoice-rounding-cross-file), and 14 edits whose text wasn't
-  in the file (cpp-lru-recency).
+  It ran `python -c "...; ..."` 15 times, which the sandbox wrongly refused because of the `;`
+  inside the quotes, a RepoPilot bug (deep-merge-nested). It sent 13 replies that weren't JSON
+  (invoice-rounding-cross-file), and 14 edits whose text wasn't in the file because it had put a
+  multi-line function on one line (cpp-lru-recency).
 - 2 of the 3 solved tasks also used all 30 steps: the fix came early, then the model wandered.
 - It edited visible tests in 3 tasks despite being told not to; scoring overwrites them with the
   hidden tests, so this can't fake a pass.
 
 The harness worked on Windows throughout: g++ built every task, and the syntax check refused
 only edits that the compiler would also reject.
+
+**Changes after this run** (see "Guards for small models" in `docs/ARCHITECTURE.md`): whitespace-
+and indentation-tolerant edits, quoted shell operators and `&&` allowed, "did you mean" for
+missing files, warnings and a stop for repeated actions, a check before finishing, and hints when
+tests pass or pytest finds no tests. The model, tasks and scoring are unchanged, so a second run
+measures the harness alone.
+
+Replaying the first run's actions through the new tools (same actions, so only an estimate of
+what changes): 33 of its 69 refused edits would now apply, all in cpp-lru-recency and
+mutable-default-tags; the other 36 were real syntax errors and are still refused. All 15 refused
+commands would now run, and 23 of the 26 edits or reads of a file that doesn't exist now name the
+right file.

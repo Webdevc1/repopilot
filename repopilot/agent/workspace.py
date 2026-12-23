@@ -18,7 +18,39 @@ from pathlib import Path
 
 from ..repo.files import IGNORE_DIRS, iter_files, read_text
 
-BLOCKED = set(";|&><`$\n")
+SHELL_HELP = {
+    "|": "pipes aren't available: commands run without a shell. Use the grep or read_file tool to look at output",
+    ">": "redirection isn't available: commands run without a shell. Use write_file to create files",
+    "<": "redirection isn't available: commands run without a shell",
+    ";": "use && between commands (each runs only if the one before succeeded), or run them one at a time",
+    "&": "background jobs aren't available; use && to run commands one after another",
+}
+
+
+def split_command(command: str):
+    """The steps of a command, each an argv list: 'make && ./t' -> [['make'], ['./t']].
+    Commands run without a shell, so ; | > inside quotes (python -c "a; b") are ordinary
+    characters; only unquoted shell operators are refused, with a hint about what to do instead."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";|&<>")
+    lex.whitespace_split = True
+    try:
+        tokens = list(lex)
+    except ValueError as e:                                   # an unclosed quote
+        raise CommandRefused(f"couldn't parse the command: {e}")
+    steps, cur = [], []
+    for t in tokens:
+        if t == "&&":
+            if not cur:
+                raise CommandRefused("empty command before &&")
+            steps.append(cur)
+            cur = []
+        elif t and set(t) <= set(";|&<>"):
+            raise CommandRefused(f"'{t}' isn't allowed: " + SHELL_HELP[t[0]])
+        else:
+            cur.append(t)
+    if not cur:
+        raise CommandRefused("empty command")
+    return steps + [cur]
 ALLOWED_PROGRAMS = {"python", "python3", "pytest", "ls", "cat", "head", "tail", "grep", "find", "wc", "echo", "diff", "git",
                     # C and C++: compilers and build tools. They add no power `python` doesn't already have.
                     "make", "cmake", "ctest", "ninja", "gcc", "g++", "cc", "c++", "clang", "clang++", "cl"}
@@ -129,9 +161,23 @@ class Workspace:
             argv = ["docker", "run", "--rm", "--network", "none", "--memory", "2g", "--cpus", "2",
                     "-e", "PYTHONPATH=/work", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTEST_ADDOPTS=-p no:cacheprovider",
                     *(["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"] if hasattr(os, "getuid") else []),
-                    "-v", f"{self.root}:/work", "-w", "/work", self.image, "sh", "-c", command]
+                    "-v", f"{self.root}:/work", "-w", "/work", self.image,
+                    # validated the same way as local commands, then quoted, so sh only sees the && between steps
+                    "sh", "-c", " && ".join(shlex.join(step) for step in split_command(command))]
             env = None
         else:
+            steps = split_command(command)
+            if len(steps) > 1:                        # a && b: run in order, stop at the first failure
+                for step in steps:                       # every step must be allowed before any runs
+                    if not self._inside_workspace(step[0]):  # (a program built by an earlier step can't exist yet)
+                        self._local_argv(shlex.join(step))
+                outs = []
+                for step in steps:
+                    code, out = self.run(shlex.join(step), timeout)
+                    outs.append(f"$ {shlex.join(step)}\n{out}")
+                    if code != 0:
+                        break
+                return code, "".join(outs)[-6000:]
             argv = self._local_argv(command)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp), "PYTHONPATH": str(self.root),
                    "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0", "LANG": "C.UTF-8", "TMPDIR": str(self.tmp)}
@@ -149,11 +195,7 @@ class Workspace:
             return 127, f"command not found: {e.filename}"
 
     def _local_argv(self, command):
-        if any(ch in BLOCKED for ch in command):
-            raise CommandRefused("shell operators (; | & > < ` $) are not allowed; run one command at a time")
-        argv = shlex.split(command)
-        if not argv:
-            raise CommandRefused("empty command")
+        (argv,) = split_command(command)
         prog = argv[0]
         built = self._built_program(prog)
         if built:
@@ -165,6 +207,15 @@ class Workspace:
         if prog == "pytest":
             return [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"] + argv[1:]
         return argv
+
+    def _inside_workspace(self, prog):
+        if "/" not in prog and "\\" not in prog:
+            return False
+        try:
+            self.path(prog)
+            return True
+        except ValueError:
+            return False
 
     def _built_program(self, prog):
         """A path to an executable file inside the workspace, or None. Bare names stay on the allow-list."""

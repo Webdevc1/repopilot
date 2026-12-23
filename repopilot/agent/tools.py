@@ -1,13 +1,16 @@
 """The agent's tools. Each takes keyword arguments and returns text the model reads next.
 
-`edit` is the important one. Models often get whitespace slightly wrong when quoting the code
-they want to replace, so if the exact text isn't found we look for the closest block of lines
-(similarity >= 0.9 ignoring whitespace) and say which lines were replaced. Every edit to a
-Python, C or C++ file is syntax-checked and refused if it would break the file.
+`edit` is the important one. Small models often quote the code they want to replace
+imperfectly, so if the exact text isn't found we try, in order: the same text ignoring all
+whitespace differences (lines joined or split, spaces), then the closest block of lines
+(similarity >= 0.9). Line-number prefixes copied from read_file are dropped. Every edit to a
+Python, C or C++ file is syntax-checked and refused if it would break the file; for Python, a
+replacement with the wrong indentation is first re-indented to fit where it goes.
 """
 import ast
 import difflib
 import re
+import textwrap
 
 from ..repo import cfamily
 from ..repo.files import DISPLAY, is_cfamily, iter_files, language
@@ -23,7 +26,7 @@ SPECS = {
     "repo_map": ("Overview: the most important files and their classes/functions.", {}),
     "edit": ("Replace a block of text in a file. 'old' must match the current text (copy it exactly).", {"path": "file", "old": "text to replace", "new": "replacement"}),
     "write_file": ("Create or overwrite a whole file.", {"path": "file", "content": "full new content"}),
-    "run": ("Run ONE command in the repo, e.g. 'pytest -q', 'python run_tests.py', 'make test' or 'ctest'. No pipes or &&.", {"command": "the command"}),
+    "run": ("Run a command in the repo, e.g. 'pytest -q', 'python run_tests.py' or 'make test'. Steps can be joined with &&; there are no pipes or redirection.", {"command": "the command"}),
     "finish": ("Stop: you're done. Summarize what you changed and why.", {"summary": "what you did"}),
 }
 
@@ -85,6 +88,63 @@ def _reindent(new, old_block, given_old):
     return "".join((" " * delta + l) if l.strip() else l for l in new.splitlines(True))
 
 
+_NUMBERED = re.compile(r"^\s*\d+\| ?")
+
+
+def strip_line_numbers(old, new):
+    """'   12| x = 1' lines copied from read_file -> 'x = 1', when every line of `old` has them."""
+    lines = [l for l in old.splitlines() if l.strip()]
+    if lines and all(_NUMBERED.match(l) for l in lines):
+        drop = lambda t: "\n".join(_NUMBERED.sub("", l, count=1) for l in t.split("\n"))
+        return drop(old), drop(new)
+    return old, new
+
+
+def loose_find(text, old):
+    """Spans of `text` equal to `old` apart from whitespace (spaces, indentation, line breaks)."""
+    tokens = re.findall(r"\w+|[^\w\s]", old)
+    if len(tokens) < 3:                                  # too short to place safely
+        return []
+    word = lambda t: t[0].isalnum() or t[0] == "_"
+    pattern = re.escape(tokens[0]) + "".join(
+        (r"\s+" if word(a) and word(b) else r"\s*") + re.escape(b) for a, b in zip(tokens, tokens[1:]))
+    return [m.span() for m in re.finditer(pattern, text)]
+
+
+def _ws(line):
+    return line[:len(line) - len(line.lstrip())]
+
+
+def python_reindents(text, start, end, new):
+    """Other indentations of `new` (replacing text[start:end]) to try when the edit as given
+    breaks a Python file. Models often write the replacement relative to column 0, or with the
+    first line unindented and the rest absolute."""
+    line_start = text.rfind("\n", 0, start) + 1
+    prefix = text[line_start:start]
+    if prefix.strip():                                   # starts mid-line: nothing sensible to try
+        return []
+    base = _ws(text[line_start:text.find("\n", line_start) if "\n" in text[line_start:] else len(text)])
+    lines = new.split("\n")
+    first_ws = _ws(lines[0])
+    out = []
+    # 1. keep each line's indentation relative to the first line, anchored where the first line goes
+    rel = [lines[0]] + [(prefix + first_ws + l[len(first_ws):]) if l.startswith(first_ws) and l.strip() else
+                        ((prefix + first_ws + l.lstrip()) if l.strip() else l) for l in lines[1:]]
+    out.append("\n".join(rel))
+    # 2. dedent the whole block, then indent it like the line it replaces
+    ded = textwrap.dedent(new).split("\n")
+    out.append("\n".join([ded[0].lstrip() if prefix else base + ded[0]] +
+                         [(base + l) if l.strip() else l for l in ded[1:]]))
+    return [c for c in out if c != new]
+
+
+def _is_test_file(path):
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    stem = name.rsplit(".", 1)[0]
+    return name.startswith("test_") or stem.endswith(("_test", "_tests", "_unittest")) or \
+        "/tests/" in "/" + path.replace("\\", "/") or "/test/" in "/" + path.replace("\\", "/")
+
+
 class Tools:
     def __init__(self, ws):
         self.ws = ws
@@ -97,8 +157,19 @@ class Tools:
             return getattr(self, "t_" + name)(**(args or {}))
         except TypeError as e:
             return f"error: bad arguments for {name}: {e}"
-        except (ValueError, FileNotFoundError, IsADirectoryError, CommandRefused, re.error) as e:
+        except FileNotFoundError:
+            return self._no_such_file((args or {}).get("path", ""))
+        except (ValueError, IsADirectoryError, CommandRefused, re.error) as e:
             return f"error: {e}"
+
+    def _no_such_file(self, path):
+        """Not the raw OSError (which shows a temp folder path): say which files look similar."""
+        files = list(iter_files(self.ws.root))
+        name = str(path).replace("\\", "/").rsplit("/", 1)[-1]
+        similar = [f for f in files if f.rsplit("/", 1)[-1] == name]
+        similar += [f for f in difflib.get_close_matches(str(path), files, n=3, cutoff=0.5) if f not in similar]
+        hint = f" Did you mean: {', '.join(similar[:3])}?" if similar else ""
+        return f"error: there is no file '{path}'.{hint} Use repo_map, list_files or search to find the right file."
 
     def t_list_files(self, path="."):
         base = self.ws.path(path)
@@ -141,16 +212,26 @@ class Tools:
 
     def t_edit(self, path, old, new):
         text = self.ws.read(path)
+        old, new = strip_line_numbers(old, new)
         count = text.count(old) if old else 0
-        note = ""
+        note, span = "", None
         if count == 1:
-            updated = text.replace(old, new, 1)
+            span = (text.index(old), text.index(old) + len(old))
         elif count > 1:
             return f"error: that text appears {count} times in {path}; include more surrounding lines so it is unique"
         else:
+            spans = loose_find(text, old)
+            if len(spans) > 1:
+                return f"error: that text appears {len(spans)} times in {path}; include more surrounding lines so it is unique"
+            if spans:
+                span, note = spans[0], " (matched ignoring whitespace)"
+        if span:
+            updated = text[:span[0]] + new + text[span[1]:]
+        else:
             m = fuzzy_find(text, old)
             if m is None:
-                return f"error: couldn't find that text in {path}. Read the file again and copy the lines exactly."
+                return (f"error: couldn't find that text in {path}. Read the file again and copy the lines exactly "
+                        "(or edit a smaller part, a line or two).")
             lines = text.splitlines(True)
             block = "".join(lines[m[0]:m[1]])
             repl = _reindent(new, block, old)
@@ -159,11 +240,21 @@ class Tools:
             updated = "".join(lines[:m[0]]) + repl + "".join(lines[m[1]:])
             note = f" (matched approximately at lines {m[0] + 1}-{m[1]}, similarity {m[2]:.2f})"
         err = _syntax_error(path, updated, text)
+        if err and span and language(path) == "python":
+            for cand in python_reindents(text, span[0], span[1], new):
+                attempt = text[:span[0]] + cand + text[span[1]:]
+                if not _syntax_error(path, attempt, text):
+                    updated, err, note = attempt, None, note + " (re-indented your new text to fit)"
+                    break
         if err:
             return f"error: edit not applied, it would make {path} {err}"
         self.ws.write(path, updated)
         self._index = None
-        return f"edited {path}{note}"
+        return f"edited {path}{note}" + self._test_note(path)
+
+    def _test_note(self, path):
+        return (f"\nnote: {path} is a test file. The task is to fix the code; changing tests doesn't count."
+                if _is_test_file(path) else "")
 
     def t_write_file(self, path, content):
         try:
@@ -175,10 +266,13 @@ class Tools:
             return f"error: not written, {err}"
         self.ws.write(path, content)
         self._index = None
-        return f"wrote {path} ({len(content.splitlines())} lines)"
+        return f"wrote {path} ({len(content.splitlines())} lines)" + (self._test_note(path) if before is not None else "")
 
     def t_run(self, command):
         code, out = self.ws.run(command)
+        if code == 5 and "pytest" in command:
+            out += ("\n(pytest found no tests to run. Check your fix another way: run a short "
+                    "python -c \"...\" snippet that tries the example from the task, or write a small test file and run it.)")
         return f"exit code {code}\n{out}"
 
     def t_finish(self, summary=""):
