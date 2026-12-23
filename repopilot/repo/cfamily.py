@@ -122,8 +122,8 @@ _CLASS_ATTR = re.compile(r"(\b(?:class|struct|union)\s+)([A-Z][A-Z0-9_]+)(?=\s+[
 # `LEVELDB_EXPORT void F();` or `class FOO_API Bar {`. Only these suffixes are masked: other
 # all-caps words can be real types (PROCESS_INFORMATION, FILE).
 _EXPORT = re.compile(r"\b(?:[A-Z][A-Z0-9_]*_(?:EXPORT|EXPORTS|API|EXTERN|IMPORT|DLL|PUBLIC|HIDDEN|VISIBLE|LOCAL|"
-                     r"INLINE|FORCEINLINE|NOINLINE|DEPRECATED|NODISCARD|NORETURN|UNUSED|CDECL|STDCALL)|WINAPI|"
-                     r"APIENTRY|CALLBACK)\b(?!\s*\()")
+                     r"INLINE|FORCEINLINE|NOINLINE|DEPRECATED|NODISCARD|NORETURN|UNUSED|CDECL|STDCALL|FUNC|DDEF)|"
+                     r"WINAPI|APIENTRY|CALLBACK)\b(?=[ \t]+[A-Za-z_])")
 
 
 def parse(path, source: str) -> Parsed:
