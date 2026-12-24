@@ -18,7 +18,7 @@
 
 Every part that talks to a model goes through `llm.py`, one small OpenAI-compatible client
 (retries, a disk cache keyed on the full request so re-running an evaluation is free, token
-counts). Tests use `FakeLLM`, which replays scripted replies, so all 92 tests run offline.
+counts). Tests use `FakeLLM`, which replays scripted replies, so all 93 tests run offline.
 
 ## 1. Code search (`repo/`, `search/`)
 

@@ -71,7 +71,13 @@ def summary(rows):
     toks = sum(r["usage"].get("prompt_tokens", 0) + r["usage"].get("completion_tokens", 0) for r in rows)
     lines = [f"**Resolved: {solved}/{len(rows)} ({100 * solved / n:.0f}%)**  ",
              f"Average steps: {sum(r['steps'] for r in rows) / n:.1f}, average time: {sum(r['seconds'] for r in rows) / n:.1f}s"
-             + (f", tokens per task: {toks / n:,.0f}" if toks else ""), "",
+             + (f", tokens per task: {toks / n:,.0f}" if toks else "") + "  "]
+    cached = sum(r["usage"].get("cached", 0) for r in rows)
+    if cached:
+        calls = cached + sum(r["usage"].get("calls", 0) for r in rows)
+        lines.append(f"Model replies reused from the cache: {cached} of {calls} (identical requests to an earlier run;"
+                     " time and tokens count only the new ones)")
+    lines += ["",
              "| Task | Resolved | Steps | Seconds |", "| --- | --- | --- | --- |"]
     lines += [f"| {r['id']} | {'yes' if r['resolved'] else 'no'} | {r['steps']} | {r['seconds']} |" for r in rows]
     return "\n".join(lines) + "\n"

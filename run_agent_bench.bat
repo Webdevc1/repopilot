@@ -64,7 +64,9 @@ echo === MODELS ON THIS COMPUTER === >> "%LOG%"
 ollama list >> "%LOG%" 2>&1
 
 echo Running the agent on the %SUITE% suite. This takes a while; progress is in agent_bench_output.txt
-python -m repopilot bench --suite %SUITE% >> "%LOG%" 2>&1
+REM --no-cache: ask the model every time, so each run is a real measurement rather than a replay of
+REM saved replies from an earlier run.
+python -m repopilot bench --suite %SUITE% --no-cache >> "%LOG%" 2>&1
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv >> "%LOG%" 2>&1
 ollama ps >> "%LOG%" 2>&1
 REM Unload the model now instead of after Ollama's 5-minute wait, to free the GPU and RAM.

@@ -5,10 +5,10 @@ import sys
 from pathlib import Path
 
 
-def _llm():
+def _llm(cache=True):
     from .config import LLMSettings
     from .llm import LLM
-    return LLM(LLMSettings.from_env())
+    return LLM(LLMSettings.from_env(), cache=cache)
 
 
 def _index(path, llm=None):
@@ -142,7 +142,7 @@ def cmd_bench(a):
             if not ok:
                 print("    " + out.strip().replace("\n", "\n    ")[-1500:])
         return 1 if bad else 0
-    rows = run_bench(tasks, _llm(), AgentConfig(max_steps=a.max_steps), n=a.n, out_dir=a.out)
+    rows = run_bench(tasks, _llm(cache=not a.no_cache), AgentConfig(max_steps=a.max_steps), n=a.n, out_dir=a.out)
     print("\n" + (Path(a.out) / "summary.md").read_text())
     if a.predictions:
         write_predictions(rows, a.predictions)
@@ -194,6 +194,8 @@ def main(argv=None):
     s.add_argument("--only", help="comma-separated task ids"); s.add_argument("-n", type=int, default=1)
     s.add_argument("--max-steps", type=int, default=30); s.add_argument("--out", default="benchmarks/agent_run")
     s.add_argument("--predictions", help="also write SWE-bench predictions JSONL here")
+    s.add_argument("--no-cache", action="store_true",
+                   help="ask the model every time instead of reusing saved replies to identical requests")
     s.add_argument("--check", action="store_true", help="only verify the tasks themselves (no LLM)"); s.set_defaults(fn=cmd_bench)
     s = sub.add_parser("mine", help="mine benchmark tasks from git history"); s.add_argument("repo"); s.add_argument("--out", default="mined_tasks")
     s.add_argument("--max", type=int, default=20); s.add_argument("--no-validate", action="store_true")
