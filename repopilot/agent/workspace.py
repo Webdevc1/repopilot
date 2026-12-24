@@ -53,7 +53,9 @@ def split_command(command: str):
     return steps + [cur]
 ALLOWED_PROGRAMS = {"python", "python3", "pytest", "ls", "cat", "head", "tail", "grep", "find", "wc", "echo", "diff", "git",
                     # C and C++: compilers and build tools. They add no power `python` doesn't already have.
-                    "make", "cmake", "ctest", "ninja", "gcc", "g++", "cc", "c++", "clang", "clang++", "cl"}
+                    "make", "cmake", "ctest", "ninja", "gcc", "g++", "cc", "c++", "clang", "clang++", "cl",
+                    # JavaScript and TypeScript
+                    "node", "npm", "npx", "yarn", "pnpm", "tsc", "jest", "vitest", "mocha"}
 # Compiler settings passed through to commands (MSVC's cl needs INCLUDE/LIB from a developer prompt).
 COMPILER_ENV = ("CC", "CXX", "CFLAGS", "CXXFLAGS", "INCLUDE", "LIB", "LIBPATH")
 # Built from docker/Dockerfile (Python, pytest, g++, make, cmake): docker build -t repopilot-sandbox docker

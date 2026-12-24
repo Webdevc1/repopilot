@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..llm import extract_json
 from ..repo import cfamily
-from ..repo.files import is_cfamily, language
+from ..repo.files import FENCE, IGNORE_DIRS, is_cfamily, is_jsfamily, language, treesitter_module
 from .taint import scan
 
 TRIAGE_PROMPT = """You are a security reviewer. A static analyzer reports this possible vulnerability.
@@ -48,15 +48,20 @@ ADVICE = {"python": "Prefer parameterized queries, argument lists instead of she
                     "os.path.basename / realpath checks, yaml.safe_load, ast.literal_eval.",
           "c": "Prefer bounded copies (snprintf, strncpy with an explicit terminator), a constant format string "
                "(printf(\"%s\", s)), execv with an argument array instead of system(), allow-lists and length "
-               "checks, prepared statements, and setting a pointer to NULL after free()."}
+               "checks, prepared statements, and setting a pointer to NULL after free().",
+          "js": "Prefer execFile/spawn with an argument array (no shell), parameterized queries (? or $1 "
+                "placeholders), textContent instead of innerHTML, escaping or DOMPurify for HTML, path.basename or "
+                "a resolved-path startsWith(root) check, allow-lists for redirects and URLs, JSON.parse instead of "
+                "eval, and contextIsolation: true / nodeIntegration: false in Electron."}
 
 
 def _context(root, finding, radius=25):
     text = (Path(root) / finding.file).read_text(encoding="utf-8")
     lines = text.splitlines()
-    if is_cfamily(language(finding.file)):
+    mod = treesitter_module(language(finding.file))
+    if mod:
         try:
-            span = cfamily.enclosing_function(cfamily.parse(finding.file, text), finding.line)
+            span = mod.enclosing_function(mod.parse(finding.file, text), finding.line)
         except cfamily.Unavailable:
             span = None
         if span:
@@ -75,10 +80,10 @@ def _context(root, finding, radius=25):
 def _fields(root, f):
     flow = "\n".join(f"  {s.file}:{s.line}  {s.note}" for s in f.path)
     lang = language(f.file)
-    c = is_cfamily(lang)
+    family = "c" if is_cfamily(lang) else "js" if is_jsfamily(lang) else "python"
     return dict(title=f.title, cwe=f.cwe, sink=f.sink, function=f.function, file=f.file, line=f.line,
-                flow=flow, code=_context(root, f), fence="cpp" if c else "python",
-                advice=ADVICE["c" if c else "python"])
+                flow=flow, code=_context(root, f), fence="cpp" if family == "c" else FENCE.get(lang, "python"),
+                advice=ADVICE[family])
 
 
 def triage(finding, llm, root) -> dict:
@@ -98,15 +103,16 @@ def suggest_fix(finding, llm, root) -> dict:
         result["error"] = "no usable fix in the reply"
         return result
     work = Path(tempfile.mkdtemp(prefix="repopilot-fix-")) / "src"
-    shutil.copytree(root, work)
+    shutil.copytree(root, work, ignore=shutil.ignore_patterns(*IGNORE_DIRS))     # not node_modules or .git
     target = work / finding.file
     text = target.read_text(encoding="utf-8")
     if text.count(old) != 1:
         result["error"] = "the 'old' text does not appear exactly once"
         return result
     patched = text.replace(old, new)
-    if is_cfamily(language(finding.file)):
-        before, after = cfamily.parse(finding.file, text).errors(), cfamily.parse(finding.file, patched).errors()
+    mod = treesitter_module(language(finding.file))
+    if mod:
+        before, after = mod.parse(finding.file, text).errors(), mod.parse(finding.file, patched).errors()
         if after > before:
             result["error"] = f"fix adds syntax errors ({before} -> {after})"
             return result

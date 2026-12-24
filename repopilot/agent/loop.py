@@ -40,7 +40,9 @@ Reply with ONE JSON object and nothing else:
 _CFAMILY_HINT = ("\nTo find the tests, look for run_tests.py, a Makefile (make test), CMakeLists.txt (cmake -S . -B build, "
                  "cmake --build build, then ctest --test-dir build) or a tests/ folder. A declaration in a header and "
                  "its definition in a .c/.cpp file must stay in sync.")
-HINTS = {"C": _CFAMILY_HINT, "C++": _CFAMILY_HINT}
+_JS_HINT = ("\nTo find the tests, look at package.json's \"scripts\" (npm test) or a test/ or __tests__/ folder; "
+            "run one test file with npx jest <file> or node --test <file>. Keep import/export style as the file has it.")
+HINTS = {"C": _CFAMILY_HINT, "C++": _CFAMILY_HINT, "JavaScript": _JS_HINT, "TypeScript": _JS_HINT}
 
 
 @dataclass

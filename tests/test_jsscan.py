@@ -1,12 +1,17 @@
 """The JavaScript/TypeScript scanner: labeled development cases and the ideas it relies on."""
 import json
 import re
+import shutil
 from pathlib import Path
 
 import pytest
 
+from repopilot.agent.tools import Tools
+from repopilot.agent.workspace import Workspace
+from repopilot.llm import FakeLLM
 from repopilot.repo import jsfamily
 from repopilot.scan.jstaint import scan_files
+from repopilot.scan.triage import suggest_fix, triage
 from repopilot.scan.sarif import to_sarif
 from repopilot.scan.taint import scan
 
@@ -172,3 +177,41 @@ def test_without_the_grammars_nothing_breaks(monkeypatch):
         raise jsfamily.Unavailable("not installed")
     monkeypatch.setattr(jsfamily, "_parser", missing)
     assert scan_files([("a.js", "eval(location.hash)")]) == []
+
+
+def test_triage_shows_the_js_handler_and_js_advice(tmp_path):
+    (tmp_path / "srv.js").write_text(EXPRESS + "app.get('/p', (req, res) => {\n  const { exec } = require('child_process');\n"
+                                     "  exec('ping ' + req.query.host);\n});\n")
+    (tmp_path / "node_modules" / "big").mkdir(parents=True)
+    (tmp_path / "node_modules" / "big" / "index.js").write_text("module.exports = 1;\n")
+    (f,) = scan(tmp_path)
+    llm = FakeLLM(['{"verdict": "true_positive", "confidence": 0.9, "reason": "host goes into a shell"}',
+                   '{"old": "exec(\'ping \' + req.query.host);", "new": "require(\'child_process\').execFile(\'ping\', '
+                   '[req.query.host]);", "explanation": "no shell"}'])
+    assert triage(f, llm, tmp_path)["verdict"] == "true_positive"
+    prompt = llm.calls[0][0]["content"]
+    assert "```javascript" in prompt and "app.get('/p'" in prompt
+    fix = suggest_fix(f, llm, tmp_path)
+    assert fix["verified"] and "execFile" in fix["patched_text"]
+    assert "execFile" in llm.calls[1][0]["content"]                       # the JS advice
+
+
+def test_js_edits_are_syntax_checked(tmp_path):
+    (tmp_path / "a.js").write_text("function add(a, b) {\n  return a + b;\n}\n")
+    with Workspace(tmp_path, docker=False) as ws:
+        t = Tools(ws)
+        r = t.t_edit("a.js", "return a + b;\n}", "return a + b;\n")
+        assert r.startswith("error: edit not applied") and "invalid JavaScript" in r
+        r = t.t_edit("a.js", "function add(a, b) {", "function add(a, b) {\n  return a - b;\n}")
+        assert "replaced all of add" in r and ws.read("a.js") == "function add(a, b) {\n  return a - b;\n}\n"
+        if shutil.which("node"):
+            assert ws.run("node -e \"console.log(require('./a.js') === undefined ? 1 : 2)\"")[0] == 0
+
+
+def test_pipeline_security_check_covers_javascript(tmp_path):
+    from repopilot.pipeline import security_check
+    (tmp_path / "srv.js").write_text(EXPRESS + "app.get('/a', (req, res) => res.json(1));\n")
+    with Workspace(tmp_path, docker=False) as ws:
+        ws.write("srv.js", EXPRESS + "app.get('/a', (req, res) => res.json(eval(req.query.x)));\n")
+        r = security_check(ws)
+    assert r["changed_files"] == ["srv.js"] and len(r["new"]) == 1 and r["new"][0].startswith("CWE-95")

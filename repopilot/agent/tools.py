@@ -13,7 +13,7 @@ import re
 import textwrap
 
 from ..repo import cfamily
-from ..repo.files import DISPLAY, is_cfamily, iter_files, language
+from ..repo.files import DISPLAY, is_cfamily, is_jsfamily, iter_files, language, treesitter_module
 from ..repo.symbols import RepoMap
 from ..search.index import RepoIndex, SearchConfig
 from .workspace import CommandRefused
@@ -50,9 +50,10 @@ def _syntax_error(path, text, before=None):
             return None
         except SyntaxError as e:
             return f"invalid Python, line {e.lineno}: {e.msg}"
-    if is_cfamily(lang) and cfamily.available():
-        after = cfamily.parse(path, text).error_lines()
-        old = cfamily.parse(path, before).error_lines() if before else []
+    mod = treesitter_module(lang)
+    if mod and mod.available():
+        after = mod.parse(path, text).error_lines()
+        old = mod.parse(path, before).error_lines() if before else []
         if len(after) > len(old):
             new = sorted(set(after) - set(old)) or after
             return f"invalid {DISPLAY[lang]}, syntax error near line {new[0]}"
@@ -174,12 +175,12 @@ def whole_function(path, text, span, old, new):
             return None
         last = found[0].end_lineno
         name = found[0].name
-    elif is_cfamily(lang) and cfamily.available():
+    elif (mod := treesitter_module(lang)) and mod.available():
         if new.count("{") != new.count("}") or "{" not in new:
             return None
-        defs = [d for d in cfamily.definitions(cfamily.parse(path, text))
-                if d.kind in ("function", "method") and d.has_body and d.start == first
-                and d.name.split("::")[-1] + "(" in new.replace(" (", "(")]
+        defs = [d for d in mod.definitions(mod.parse(path, text))
+                if d.kind in ("function", "method") and d.has_body and d.line == first
+                and re.split(r"::|\.", d.name)[-1] + "(" in new.replace(" (", "(")]
         if not defs:
             return None
         last, name = defs[0].end, defs[0].name
