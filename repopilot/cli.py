@@ -186,7 +186,7 @@ def main(argv=None):
     s.add_argument("--fail-on-findings", action="store_true", help="exit 1 if anything is found (for CI)"); s.set_defaults(fn=cmd_scan)
     s = sub.add_parser("scan-bench", help="precision/recall vs Bandit, Flawfinder and Semgrep")
     s.add_argument("--corpus", default="benchmarks/scan_corpus"); s.add_argument("--semgrep-config", default="p/python")
-    s.add_argument("--tools", default="bandit,flawfinder,semgrep", help="other tools to compare against (comma-separated, or '')")
+    s.add_argument("--tools", default="bandit,flawfinder,semgrep,eslint,njsscan", help="other tools to compare against (comma-separated, or '')")
     s.set_defaults(fn=cmd_scan_bench)
     s = sub.add_parser("bench", help="run the agent on benchmark tasks"); s.add_argument("--tasks", help="folder of tasks (default: built-in)")
     s.add_argument("--suite", choices=["python", "cpp", "all"], default="python",

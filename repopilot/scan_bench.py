@@ -1,6 +1,6 @@
 """Score the scanner against labeled code, side by side with Bandit, Flawfinder and Semgrep (if installed).
 
-Labels are `# expect: CWE-xx` (Python) or `// expect: CWE-xx` (C/C++) comments on vulnerable lines.
+Labels are `# expect: CWE-xx` (Python) or `// expect: CWE-xx` (C/C++, JS/TS) comments on vulnerable lines.
 Bandit only reads Python and Flawfinder only C/C++, so each runs where it applies. Tools use different CWE numbers for
 the same bug (Bandit files yaml.load under CWE-20, for example), so a finding counts as correct
 if it points at a labeled line (same file, within one line); CWE agreement is reported separately
@@ -9,10 +9,12 @@ for RepoPilot. Duplicate findings on one line count once.
 import csv
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -113,7 +115,97 @@ def run_semgrep(folder, config="p/python", timeout=120):
     return {(Path(r["path"]).resolve().relative_to(base).as_posix(), r["start"]["line"]) for r in data.get("results", [])}
 
 
-def compare(folder, semgrep_config="p/python", tools=("bandit", "flawfinder", "semgrep")):
+# eslint-plugin-security rules -> CWE (it reports risky constructs, not data flow)
+ESLINT_CWE = {"detect-child-process": "CWE-78", "detect-eval-with-expression": "CWE-95",
+              "detect-non-literal-fs-filename": "CWE-22", "detect-non-literal-regexp": "CWE-1333",
+              "detect-non-literal-require": "CWE-95", "detect-unsafe-regex": "CWE-1333",
+              "detect-object-injection": "CWE-1321", "detect-possible-timing-attacks": "CWE-208",
+              "detect-pseudoRandomBytes": "CWE-338", "detect-buffer-noassert": "CWE-787",
+              "detect-new-buffer": "CWE-1321", "detect-disable-mustache-escape": "CWE-79",
+              "detect-no-csrf-before-method-override": "CWE-352", "detect-bidi-characters": "CWE-1007"}
+
+_ESLINT_CONFIG = """import security from "eslint-plugin-security";
+let ts = null;
+try { ts = (await import("@typescript-eslint/parser")).default; } catch {}
+export default [{
+  files: ["**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}"],
+  languageOptions: { sourceType: "module", ...(ts ? { parser: ts } : {}), parserOptions: { ecmaFeatures: { jsx: true } } },
+  plugins: { security },
+  rules: { ...security.configs.recommended.rules },
+}];
+"""
+
+
+def _ranges_to_lines(found, expected):
+    """Tools that report a range of lines: count each finding on the labeled line it covers, if any."""
+    exp = {(f, l) for f, l, _ in expected}
+    out = set()
+    for f, start, end in found:
+        inside = sorted(l for ef, l in exp if ef == f and start - 1 <= l <= end + 1)
+        out.add((f, inside[0] if inside else start))
+    return out
+
+
+def run_eslint(folder, skip_rules=()):
+    """ESLint with eslint-plugin-security's recommended rules. Needs a folder with them installed
+    (npm install eslint eslint-plugin-security @typescript-eslint/parser), named by REPOPILOT_ESLINT_DIR."""
+    home = os.environ.get("REPOPILOT_ESLINT_DIR")
+    exe = Path(home, "node_modules", ".bin", "eslint" + (".cmd" if sys.platform == "win32" else "")) if home else None
+    if exe is None or not exe.exists():
+        return None
+    cfg = Path(home, "repopilot.eslint.config.mjs")
+    cfg.write_text(_ESLINT_CONFIG, encoding="utf-8")
+    # ESLint 9 only lints files under its config's folder, so lint a copy placed there
+    base = Path(home, ".repopilot_lint")
+    shutil.rmtree(base, ignore_errors=True)
+    shutil.copytree(folder, base, ignore=shutil.ignore_patterns("node_modules", ".git"))
+    try:
+        p = subprocess.run([str(exe), "-c", str(cfg), "--no-warn-ignored", "--format", "json", str(base)],
+                           capture_output=True, text=True, timeout=600, cwd=home)
+        data = json.loads(p.stdout or "[]")
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        shutil.rmtree(base, ignore_errors=True)
+        return None
+    shutil.rmtree(base, ignore_errors=True)
+    base = base.resolve()
+    out = set()
+    for f in data:
+        rel = Path(f["filePath"]).resolve().relative_to(base).as_posix()
+        for m in f.get("messages", []):
+            rule = (m.get("ruleId") or "").replace("security/", "")
+            if m.get("ruleId", "").startswith("security/") and rule not in skip_rules:
+                out.add((rel, m["line"], m.get("endLine") or m["line"]))
+    return out
+
+
+def run_njsscan(folder, errors_only=False):
+    """njsscan: semgrep and pattern rules for Node.js (pip install njsscan)."""
+    exe = _find("njsscan")
+    if not exe:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        out_file = Path(tmp, "out.json")
+        try:
+            subprocess.run([exe, "--json", "-o", str(out_file), str(Path(folder).resolve())], capture_output=True,
+                           text=True, timeout=900)
+            data = json.loads(out_file.read_text())
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
+            return None
+    base = Path(folder).resolve()
+    out = set()
+    for group in ("nodejs", "templates"):
+        for rule, v in (data.get(group) or {}).items():
+            if errors_only and v.get("metadata", {}).get("severity") != "ERROR":
+                continue
+            for f in v.get("files", []):
+                lines = f.get("match_lines") or [0, 0]
+                p = Path(f["file_path"])
+                rel = (p if p.is_absolute() else base / p).resolve().relative_to(base).as_posix()
+                out.add((rel, lines[0], lines[-1]))
+    return out
+
+
+def compare(folder, semgrep_config="p/python", tools=("bandit", "flawfinder", "semgrep", "eslint", "njsscan")):
     expected = labels(folder)
     rows = {}
     t = time.time()
@@ -121,7 +213,12 @@ def compare(folder, semgrep_config="p/python", tools=("bandit", "flawfinder", "s
     rows["RepoPilot (taint analysis)"] = {**score(locs, expected), "seconds": time.time() - t,
                                          "cwe_agreement": len(with_cwe & expected) / max(len(locs & {(f, l) for f, l, _ in expected}), 1)}
     python, c = has_language(folder, {"python"}), has_language(folder, {"c", "cpp"})
+    js = has_language(folder, {"javascript", "typescript"})
+    ranged = lambda r: None if r is None else _ranges_to_lines(r, expected)
     for tool, name, fn, applies in [
+            ("eslint", "ESLint security plugin (recommended rules)", lambda: ranged(run_eslint(folder)), js),
+            ("njsscan", "njsscan (all findings)", lambda: ranged(run_njsscan(folder)), js),
+            ("njsscan", "njsscan (errors only)", lambda: ranged(run_njsscan(folder, errors_only=True)), js),
             ("bandit", "Bandit (all findings)", lambda: run_bandit(folder), python),
             ("bandit", "Bandit (medium+ severity)", lambda: run_bandit(folder, "MEDIUM"), python),
             ("flawfinder", "Flawfinder (all findings)", lambda: run_flawfinder(folder), c),
