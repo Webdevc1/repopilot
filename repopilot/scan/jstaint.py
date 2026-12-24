@@ -63,6 +63,24 @@ def source(file, line, note):
     return T(frozenset({"source"}), (Step(file, line, note),))
 
 
+def _in_attribute(t, before):
+    """A value escaped only for text between tags, placed inside a tag (an attribute), isn't safe."""
+    if t is not None and "html-text" in t.safe and before.rfind("<") > before.rfind(">"):
+        return T(t.labels, t.path, t.safe - {"CWE-79", "html-text"}, t.kinds)
+    return t
+
+
+def argv_source(file, line, note):
+    """process.argv comes from whoever runs the program. A command-line tool that reads or writes
+    the files it's given, or loads the module it's told to, is doing its job; the same text in a
+    shell command or eval still counts."""
+    return T(frozenset({"source"}), (Step(file, line, note),), frozenset({"CWE-22", "argv-module"}))
+
+
+_SCHEME = r"[a-z][a-z0-9.+-]*(?:s\?)?:(?:\\/\\/)?"
+_SCHEME_NAME = r"[a-z][a-z0-9.+-]*(?:s\?)?"
+_SCHEME_CHECK = re.compile(rf"^/\^(?:\((?:\?:)?{_SCHEME}(?:\|{_SCHEME})*\)|{_SCHEME}"
+                           rf"|\((?:\?:)?{_SCHEME_NAME}(?:\|{_SCHEME_NAME})*\):)", re.I)
 _SQL_WORDS = re.compile(r"\b(select|insert|update|delete|where|from|into|values|order\s+by|drop|create|alter)\b", re.I)
 _HTML = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9-]*[\s>/]")
 _SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "pwsh", "/bin/sh", "/bin/bash"}
@@ -264,7 +282,7 @@ class Analysis:
 
     def hit(self, t, cwe, title, sink, node, at=None):
         """Record a sink reached by t; `at` = (file, line) to report it somewhere else than the call."""
-        if t is None or cwe in t.safe:
+        if t is None or cwe in t.safe or (sink == "require" and "argv-module" in t.safe):
             return
         file, line = at or (self.file, self.line(node))
         self.hits.append((t, cwe, title, sink, file, line, node.start_point[1] + 1 if at is None else 1, self.name))
@@ -292,6 +310,15 @@ class Analysis:
             obj, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
             return prop is not None and self.text(prop) in R.KOA_REQUEST and self.is_request(obj)
         return False
+
+    def internal_messenger(self, node):
+        """process.on('message') in a forked child, a worker's parentPort, worker.on('message')."""
+        node = _unwrap(node)
+        if node is None:
+            return False
+        q, text = self.ctx.qualify(node), self.text(node)
+        last = text.split(".")[-1].lower()
+        return q in R.INTERNAL_MESSENGERS or text in R.INTERNAL_MESSENGERS or last.endswith("worker")
 
     def is_response(self, node):
         node = _unwrap(node)
@@ -521,6 +548,9 @@ class Analysis:
                 if pattern and pattern.startswith("/^") and re.search(r"\$/[a-z]*$", pattern):
                     key = self.key(argv[0])
                     return ({key: None}, {}) if key else ({}, {})
+                if pattern and _SCHEME_CHECK.match(pattern):     # /^(https?:|ms-settings:)/i.test(u)
+                    key = self.key(argv[0])
+                    return ({key: {"url-scheme"}}, {}) if key else ({}, {})
             if fn.type == "member_expression" and short == "startsWith" and argv:
                 key = self.key(fn.child_by_field_name("object"))   # resolved.startsWith(root)
                 cwes = {"CWE-22", "CWE-601"}
@@ -622,7 +652,7 @@ class Analysis:
             self.expr(idx)
             q = self.ctx.qualify(obj)
             if q in R.SOURCE_GLOBALS:
-                return source(self.file, self.line(node), f"user input: {q}")
+                return argv_source(self.file, self.line(node), f"user input: {q}")
             return self.expr(obj)
         if t in ("call_expression",):
             return self.call(node)
@@ -632,6 +662,9 @@ class Analysis:
             op = node.child_by_field_name("operator")
             op = self.text(op) if op is not None else ""
             l, r = self.expr(node.child_by_field_name("left")), self.expr(node.child_by_field_name("right"))
+            if op == "+" and r is not None:                  # '<a title="' + esc(name) + '">'
+                r = _in_attribute(r, "".join(self.text(x).strip("'\"`") for x in
+                                             reversed(_strings(node.child_by_field_name("left")))))
             if op in ("+", "&&", "||", "??"):
                 out = union(l, r)
                 if out is not None and op == "+":
@@ -643,7 +676,13 @@ class Analysis:
                 return out
             return None                                      # comparisons, arithmetic: not text
         if t == "template_string":
-            out = union(*(self.expr(c) for c in node.named_children if c.type == "template_substitution"))
+            parts, before = [], ""
+            for c in node.children:
+                if c.type == "template_substitution":
+                    parts.append(_in_attribute(self.expr(c), before))
+                elif c.type in ("string_fragment", "escape_sequence"):
+                    before += self.text(c)
+            out = union(*parts)
             if out is not None and _SQL_WORDS.search(self.text(node)):
                 out = out.kind("sql")
             if out is not None and _HTML.search(self.text(node)):
@@ -713,7 +752,9 @@ class Analysis:
         obj, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
         pname = self.text(prop) if prop is not None else ""
         q = self.ctx.qualify(node)
-        if q in R.BROWSER_SOURCES or q in R.SOURCE_GLOBALS:
+        if q in R.SOURCE_GLOBALS:
+            return argv_source(self.file, self.line(node), f"user input: {q}")
+        if q in R.BROWSER_SOURCES:
             return source(self.file, self.line(node), f"user input: {q}")
         if self.is_request(obj) and pname in R.REQUEST_PROPS:
             return source(self.file, self.line(node), f"user input: {self.text(node)}")
@@ -860,6 +901,10 @@ class Analysis:
         # cleaning
         if q in R.SANITIZERS or method in R.SAFE_METHODS or short in R.SAFE_METHODS:
             return None
+        esc = self.s.escaper(short, self.file)
+        if esc:
+            t = union(*taints)
+            return t.clean_for({"CWE-79"} if esc == "full" else {"CWE-79", "html-text"}) if t is not None else None
         for name in (q, short):
             if name in R.SANITIZE_FOR:
                 t = union(*taints)
@@ -917,7 +962,7 @@ class Analysis:
                     n = len(_params(_unwrap(argv[i])))
                     taints[i] = {j: source(self.file, line, f"data from the renderer: ipcMain '{first_str}' argument {j}")
                                  for j in range(1, max(n, 2))}
-            elif first_str in R.EVENT_SOURCES or socketish:
+            elif (first_str in R.EVENT_SOURCES or socketish) and not self.internal_messenger(receiver):
                 for i in funcs:
                     n = len(_params(_unwrap(argv[i])))
                     taints[i] = {j: source(self.file, line, f"data from a '{first_str}' event") for j in range(max(n, 1))}
@@ -981,7 +1026,7 @@ class Analysis:
             rx = _unwrap(receiver) if method in ("test", "exec") else (_unwrap(argv[0]) if argv else None)
             subject = (taints[0] if argv else None) if method in ("test", "exec") else rtaint
             pattern = self.text(rx) if rx is not None and rx.type == "regex" else self.s.regex_literal(self, rx)
-            if subject is not None and pattern and re.search(R.NESTED_QUANTIFIER, pattern):
+            if subject is not None and pattern and R.catastrophic(pattern):
                 self.hit(subject.extend(self.file, self.line(node), f"matched against {pattern}"),
                          "CWE-1333", "Regular expression with catastrophic backtracking run on user input",
                          f".{method}", node)
@@ -1082,7 +1127,7 @@ class JSScanner:
         self.units = []
         for ctx in self.files:
             self.units += [(ctx, u) for u in self._units(ctx)]
-        self.by_name = {}
+        self.by_name, self._escapers = {}, {}
         for ctx, u in self.units:
             self.by_name.setdefault(u.name.split(".")[-1], []).append(u)
         self.summaries = {}
@@ -1130,6 +1175,21 @@ class JSScanner:
                 name = node.child_by_field_name("name")
                 cls = ctx.text(name) if name is not None else cls
             stack.extend((c, cls) for c in node.named_children)
+        return out
+
+    def escaper(self, short, file):
+        """'full' or 'text' if short names the project's own HTML escaper ('text': it doesn't
+        escape quotes, so it's safe between tags but not inside an attribute), else None."""
+        if short in self._escapers:
+            return self._escapers[short]
+        out = None
+        cands = self.by_name.get(short) or []
+        if cands and R.ESCAPER_NAME.match(short):
+            u = ([c for c in cands if c.file == file] or cands)[0]
+            body = u.node.text.decode("utf-8", "replace") if u.node.text else ""
+            if R.ESCAPES_LT.search(body):
+                out = "full" if R.ESCAPES_QUOTE.search(body) else "text"
+        self._escapers[short] = out
         return out
 
     def summary_for(self, q, short, file):

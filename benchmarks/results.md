@@ -297,6 +297,30 @@ The first attempt was much worse:
   unless you pass `--include-tests`, `slice` and similar methods keep only the receiver's
   taint, and database results aren't treated as user text.
 
+**On the author's own apps.** The last check was nine of my own projects: a desktop assistant,
+a streaming companion, a collaborative editor, a page reader, a game, a launcher and some small
+tools, 84 JS/TS files in all. The first scan reported 6 findings, and reading the code showed all 6 were
+false alarms:
+- a regex flagged for backtracking that can't backtrack, `(\.[a-z0-9-]+)+`, because each repeat
+  starts with a dot;
+- `shell.openExternal(u)` after `if (!/^(https?:|ms-settings:)/i.test(u)) throw`, a scheme check
+  written as a regex;
+- two files read in a worker from messages sent by the app's own main process;
+- a model-optimizing CLI writing to the folder named on its command line, and a worker loading
+  the module path its parent passed it;
+- text passed through the project's own `esc()` helper before `innerHTML`.
+
+Each became a general rule, with a test: a sharper backtracking check, regex scheme checks,
+parent-process messages aren't user input, command-line arguments still count for shell commands
+but not for file paths or `require`, and a project's own HTML escaper is recognized. That last
+one is only trusted between tags if it leaves quotes alone, since inside an attribute a `"` gets
+out. After that, 0 findings, and every benchmark above was unchanged.
+
+Reading the same code by hand turned up one real bug that the scanner missed: another user's
+name, escaped by a helper that leaves quotes alone, placed inside an HTML attribute. The scanner
+now flags that pattern, but it still can't follow the name back to the WebSocket message it came
+from, through a custom event emitter and a `Map`. So 0 findings here is not proof of 0 bugs.
+
 ## Self-improving search on JavaScript and TypeScript
 
 Same script as for Python and C/C++, on repos cloned from GitHub (commits above).
