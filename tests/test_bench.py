@@ -72,3 +72,12 @@ def test_mine_tasks_from_git_history(tmp_path):
     assert "y % 4 == 0\n" in (tmp_path / "tasks" / task.id / "repo/cal/dates.py").read_text()   # the buggy version
     (tid, before, after, _), = self_check([task], docker=False)
     assert not before and after
+
+
+def test_summary_says_when_replies_came_from_the_cache():
+    from repopilot.bench.run import summary
+    row = {"id": "t", "resolved": True, "steps": 3, "seconds": 1.0,
+           "usage": {"calls": 1, "cached": 2, "prompt_tokens": 10, "completion_tokens": 5}}
+    assert "reused from the cache: 2 of 3" in summary([row])
+    row["usage"]["cached"] = 0
+    assert "cache" not in summary([row])

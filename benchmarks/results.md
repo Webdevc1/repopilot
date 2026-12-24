@@ -250,6 +250,7 @@ The resolve rate depends on the connected model. `run_agent_bench.bat` runs all 
 | --- | --- | --- | --- | --- | --- |
 | qwen2.5-coder:7b (Ollama, Q4_K_M, 24k context, RTX 4060 Laptop 8 GB) | **3/16 (19%)** | 3/8 | 0/8 | 20.0 | 77,165 |
 | same model, after the guards below (run 2) | **4/16 (25%)** | 2/8 | 2/8 | 13.1 | 33,570 |
+| same model, after the run 2 fixes (run 3, see the note on the cache) | **5/16 (31%)** | 3/8 | 2/8 | 13.8 | (not comparable) |
 
 Run on 23 Dec 2026 with `run_agent_bench.bat`: 53 minutes of agent time, with the model fully
 on the GPU (5.9 GB). Solved: paginate-off-by-one, leap-year-century, slugify-punctuation.
@@ -317,3 +318,20 @@ next "not JSON" failures can be read.
 Replaying run 2's edits through these changes: slugify-punctuation's own edits now pass its hidden
 tests, and the 4 passing tasks still pass. That's 5/16 for the same actions, an estimate until the
 next real run.
+
+**Run 3** (24 Dec 2026, same model, tasks and scoring): **5/16**, matching the replay estimate.
+slugify-punctuation is now solved, and the 4 tasks solved in run 2 still are.
+
+This run reused saved replies: RepoPilot caches the model's reply to an identical request (at
+temperature 0 the model would give the same answer anyway). 159 of the 221 replies came from
+run 2's cache, all of them in conversations the new fixes didn't change; all 8 C++ tasks were
+pure replays. So run 3 shows what the fixes change when the model behaves exactly as before. It
+doesn't measure run-to-run variation, and its time and token figures count only the 62 new
+replies, so they can't be compared with runs 1 and 2. `run_agent_bench.bat` now passes
+`--no-cache`, so the next run asks the model every time, and the summary says how many replies
+were reused.
+
+The laptop's `run_checks.bat` showed 3 failing tests: 89 of 92 passed. The failures were in the
+tests that create throwaway git repos. The laptop's git signs every commit, and signing can't
+prompt from inside a test, so each commit failed. The tests now ignore personal git settings.
+Everything else matched: all 16 tasks validate, and both scanner tables are the same as above.

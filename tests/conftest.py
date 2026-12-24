@@ -4,6 +4,20 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def own_git_settings(tmp_path_factory, monkeypatch):
+    """Tests make throwaway git repos, so the user's own git settings must not apply. On a laptop
+    that signs every commit, signing can't prompt from inside a test, and each commit failed."""
+    empty = tmp_path_factory.getbasetemp() / "gitconfig"
+    empty.touch()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "RepoPilot tests")
+        monkeypatch.setenv(f"GIT_{who}_EMAIL", "tests@example.com")
+
+
 def write(root: Path, files: dict):
     for rel, body in files.items():
         p = root / rel

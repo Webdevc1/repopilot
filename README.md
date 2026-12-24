@@ -135,7 +135,7 @@ repopilot/
   pipeline.py              issue -> PR
   scan_bench.py            precision/recall vs Bandit, Flawfinder and Semgrep
   cli.py                   python -m repopilot ...
-tests/                     92 tests, all offline (scripted fake model)
+tests/                     93 tests, all offline (scripted fake model)
 benchmarks/                held-out scanner corpora (Python, C/C++), Juliet scorer, demo scripts, results
 docs/ARCHITECTURE.md       how each part works and why
 ```
