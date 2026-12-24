@@ -135,3 +135,66 @@ def test_the_finish_check_works_without_a_test_command(tmp_path):
     r, llm = run_agent(tmp_path, [edit, act("finish", summary="x"), act("finish", summary="x")])
     assert r.finished and r.steps == 3
     assert "quick check of the task's example" in [m["content"] for m in llm.calls[-1] if m["role"] == "user"][2]
+
+
+DURATION = {"timeutil/duration.py": ("def parse_duration(text):\n    \"\"\"'90s' -> 90.\"\"\"\n"
+                                     "    return int(text.rstrip('s'))\n\n\ndef other():\n    return 1\n")}
+FULL = ("def parse_duration(text):\n    total = 0\n    for n, unit in re.findall(r'(\\d+)([hms])', text):\n"
+        "        total += int(n) * {'h': 3600, 'm': 60, 's': 1}[unit]\n    return total")
+
+
+def test_a_function_header_replaced_by_a_whole_function_replaces_all_of_it(tmp_path):
+    """parse-duration-units, second run: old was the def line, new a whole function, so the old
+    body stayed below; then the same edit was applied 4 more times, stacking bodies."""
+    write(tmp_path, DURATION)
+    with Workspace(tmp_path, docker=False) as ws:
+        t = Tools(ws)
+        r = t.t_edit("timeutil/duration.py", "def parse_duration(text):", FULL)
+        assert "replaced all of parse_duration" in r
+        code = ws.read("timeutil/duration.py")
+        assert "rstrip" not in code and code.count("def parse_duration") == 1 and "def other():" in code
+        again = t.t_edit("timeutil/duration.py", "def parse_duration(text):", FULL)
+        assert again.startswith("error:") and "already contains your new text" in again
+        assert ws.read("timeutil/duration.py") == code
+
+
+def test_whole_function_replacement_in_cpp(tmp_path):
+    write(tmp_path, {"src/m.cpp": "int f(int x) {\n  return x;\n}\n\nint g() { return 2; }\n"})
+    with Workspace(tmp_path, docker=False) as ws:
+        r = Tools(ws).t_edit("src/m.cpp", "int f(int x) {", "int f(int x) {\n  return x * 2;\n}")
+        assert "replaced all of f" in r
+        assert ws.read("src/m.cpp") == "int f(int x) {\n  return x * 2;\n}\n\nint g() { return 2; }\n"
+
+
+def test_a_header_edit_that_isnt_a_whole_function_stays_as_it_was(tmp_path):
+    write(tmp_path, DURATION)
+    with Workspace(tmp_path, docker=False) as ws:
+        r = Tools(ws).t_edit("timeutil/duration.py", "def parse_duration(text):", "def parse_duration(text, default=0):")
+        assert r == "edited timeutil/duration.py" and "rstrip" in ws.read("timeutil/duration.py")
+        # lines added at the top of the body (no return at the end) are an insertion, not a new function
+        r = Tools(ws).t_edit("timeutil/duration.py", "def parse_duration(text, default=0):",
+                             "def parse_duration(text, default=0):\n    text = text.strip()")
+        assert r == "edited timeutil/duration.py" and "rstrip" in ws.read("timeutil/duration.py")
+
+
+def test_line_breaks_typed_as_backslash_n(tmp_path):
+    """slugify-punctuation, second run: every line break in the replacement arrived as the two
+    characters \\ and n, so each attempt was a syntax error."""
+    write(tmp_path, {"textkit/slug.py": "def slugify(title):\n    return title.lower().replace(' ', '-')\n"})
+    with Workspace(tmp_path, docker=False) as ws:
+        r = Tools(ws).t_edit("textkit/slug.py", "def slugify(title):\\n    return title.lower().replace(' ', '-')",
+                             "import re\\n\\n\\ndef slugify(title):\\n    return re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')")
+        assert r.startswith("edited") and "into line breaks" in r
+        assert ws.read("textkit/slug.py").startswith("import re\n\n\ndef slugify(title):\n    return re.sub(")
+        # a real \\n inside a string literal is left alone
+        assert Tools(ws).t_edit("textkit/slug.py", "import re", "import re\nSEP = '\\n'").startswith("edited")
+        assert "SEP = '\\n'" in ws.read("textkit/slug.py")
+
+
+def test_unusable_replies_are_kept_in_the_trajectory(tmp_path):
+    write(tmp_path, BUGGY)
+    path = tmp_path / "t.jsonl"
+    with Workspace(tmp_path / ".", docker=False) as ws:
+        Agent(FakeLLM(["I think the bug is in mean.py"] * 3), AgentConfig(max_steps=5)).solve(ws, "fix it", None, path)
+    rows = [json.loads(l) for l in path.read_text().splitlines()]
+    assert len(rows) == 3 and rows[0]["reply"] == "I think the bug is in mean.py"

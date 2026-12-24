@@ -138,6 +138,58 @@ def python_reindents(text, start, end, new):
     return [c for c in out if c != new]
 
 
+def _unescape(s):
+    """Text whose line breaks were typed as \\n (escaped twice in the JSON) -> real line breaks."""
+    if "\\n" not in s or "\n" in s:
+        return s
+    return s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+
+
+def _line_of(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
+def whole_function(path, text, span, old, new):
+    """When `old` is just a function's first line and `new` is a complete function with that name,
+    the model means to replace the whole function: return (span of it, name), else None. Without
+    this the old body stays below the new one. Only when nothing else makes sense: in C/C++ the new
+    text closes the function's brace, and in Python its body ends with return or raise."""
+    if "\n" in old.strip() or new.count("\n") < 1:
+        return None
+    first = _line_of(text, span[0])
+    lang = language(path)
+    if lang == "python":
+        try:
+            tree, mine = ast.parse(text), ast.parse(textwrap.dedent(new))
+        except SyntaxError:
+            return None
+        if len(mine.body) != 1 or not isinstance(mine.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        if not isinstance(mine.body[0].body[-1], (ast.Return, ast.Raise)):
+            return None             # it may be meant as lines added at the top of the body; only a body
+                                    # that ends in return makes the old body below it dead code
+        found = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and n.lineno == first and n.name == mine.body[0].name]
+        if not found:
+            return None
+        last = found[0].end_lineno
+        name = found[0].name
+    elif is_cfamily(lang) and cfamily.available():
+        if new.count("{") != new.count("}") or "{" not in new:
+            return None
+        defs = [d for d in cfamily.definitions(cfamily.parse(path, text))
+                if d.kind in ("function", "method") and d.has_body and d.start == first
+                and d.name.split("::")[-1] + "(" in new.replace(" (", "(")]
+        if not defs:
+            return None
+        last, name = defs[0].end, defs[0].name
+    else:
+        return None
+    lines = text.split("\n")
+    stop = sum(len(l) + 1 for l in lines[:last]) - 1           # end of the function's last line
+    return (span[0], max(stop, span[1])), name
+
+
 def _is_test_file(path):
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     stem = name.rsplit(".", 1)[0]
@@ -213,6 +265,28 @@ class Tools:
     def t_edit(self, path, old, new):
         text = self.ws.read(path)
         old, new = strip_line_numbers(old, new)
+        if text.count(new) and old in new and new != old and not text.count(old) > text.count(new):
+            # e.g. old = a function's first line, new = that line plus a body: applying it again
+            # would stack a second copy of the body (seen 4 times in a row in a real run)
+            return (f"error: {path} already contains your new text, so this edit was already applied; doing it again "
+                    "would duplicate code. Read the file to see what it looks like now.")
+        result = self._apply_edit(path, text, old, new)
+        if isinstance(result, str):
+            plain_old, plain_new = _unescape(old), _unescape(new)
+            if (plain_old, plain_new) != (old, new):        # "\\n" typed instead of line breaks
+                retry = self._apply_edit(path, text, plain_old, plain_new)
+                if not isinstance(retry, str):
+                    retry = (retry[0], retry[1] + " (turned the \\n in your text into line breaks)")
+                    result = retry
+        if isinstance(result, str):
+            return result
+        updated, note = result
+        self.ws.write(path, updated)
+        self._index = None
+        return f"edited {path}{note}" + self._test_note(path)
+
+    def _apply_edit(self, path, text, old, new):
+        """(new file text, note), or an error message."""
         count = text.count(old) if old else 0
         note, span = "", None
         if count == 1:
@@ -226,6 +300,10 @@ class Tools:
             if spans:
                 span, note = spans[0], " (matched ignoring whitespace)"
         if span:
+            whole = whole_function(path, text, span, old, new)
+            if whole:
+                span, name = whole
+                note += f" (your new text is a whole function, so it replaced all of {name})"
             updated = text[:span[0]] + new + text[span[1]:]
         else:
             m = fuzzy_find(text, old)
@@ -248,9 +326,7 @@ class Tools:
                     break
         if err:
             return f"error: edit not applied, it would make {path} {err}"
-        self.ws.write(path, updated)
-        self._index = None
-        return f"edited {path}{note}" + self._test_note(path)
+        return updated, note
 
     def _test_note(self, path):
         return (f"\nnote: {path} is a test file. The task is to fix the code; changing tests doesn't count."
