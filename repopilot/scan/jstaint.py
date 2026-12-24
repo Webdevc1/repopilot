@@ -32,13 +32,18 @@ class T:
     kinds: frozenset = frozenset()          # "sql" when it was built into SQL text
 
     def extend(self, file, line, note):
-        return T(self.labels, self.path + (Step(file, line, note),), self.safe, self.kinds)
+        return T(self.labels, _cap(self.path + (Step(file, line, note),)), self.safe, self.kinds)
 
     def clean_for(self, cwes):
         return T(self.labels, self.path, self.safe | frozenset(cwes), self.kinds)
 
     def kind(self, k):
         return T(self.labels, self.path, self.safe, self.kinds | {k})
+
+
+def _cap(path, keep=24):
+    """Paths through recursive helpers can grow without end: keep the start and the end."""
+    return path if len(path) <= keep else path[:6] + path[-(keep - 6):]
 
 
 def union(*ts):
@@ -59,6 +64,7 @@ def source(file, line, note):
 
 
 _SQL_WORDS = re.compile(r"\b(select|insert|update|delete|where|from|into|values|order\s+by|drop|create|alter)\b", re.I)
+_HTML = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9-]*[\s>/]")
 _SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "pwsh", "/bin/sh", "/bin/bash"}
 _EXIT = {"return_statement", "throw_statement", "break_statement", "continue_statement"}
 _WRAPPERS = {"parenthesized_expression", "await_expression", "as_expression", "non_null_expression",
@@ -247,6 +253,7 @@ class Analysis:
         self.dead = False
         self.local_funcs = {}                            # closures declared in this body: name -> node
         self.depth = 0
+        self.loops = 0
 
     # ---- helpers
     def text(self, node):
@@ -421,15 +428,20 @@ class Analysis:
                     self.expr(c)
 
     def loop(self, body):
+        """Twice, so values can flow around the loop; loops inside loops once (2^depth otherwise)."""
         if body is None:
             return
+        self.loops += 1
 
-        def twice():
-            for _ in range(2):
+        def run():
+            for _ in range(2 if self.loops == 1 else 1):
                 if self.dead:
                     return
                 self.stmt(body)
-        self.branch(twice, lambda: None)
+        try:
+            self.branch(run, lambda: None)
+        finally:
+            self.loops -= 1
 
     def if_stmt(self, node):
         cond = node.child_by_field_name("condition")
@@ -622,14 +634,20 @@ class Analysis:
             l, r = self.expr(node.child_by_field_name("left")), self.expr(node.child_by_field_name("right"))
             if op in ("+", "&&", "||", "??"):
                 out = union(l, r)
-                if out is not None and op == "+" and self.looks_sql(node):
-                    out = out.kind("sql")
+                if out is not None and op == "+":
+                    literal = " ".join(self.text(x) for x in _strings(node))
+                    if _SQL_WORDS.search(literal):
+                        out = out.kind("sql")
+                    if _HTML.search(literal):
+                        out = out.kind("html")
                 return out
             return None                                      # comparisons, arithmetic: not text
         if t == "template_string":
             out = union(*(self.expr(c) for c in node.named_children if c.type == "template_substitution"))
             if out is not None and _SQL_WORDS.search(self.text(node)):
                 out = out.kind("sql")
+            if out is not None and _HTML.search(self.text(node)):
+                out = out.kind("html")
             return out
         if t == "ternary_expression":
             self.expr(node.child_by_field_name("condition"))
@@ -777,7 +795,7 @@ class Analysis:
     def callback(self, fn, param_taints, kinds=None, name=None):
         """Analyze a function written inline, with the variables around it and given parameter taints."""
         sub = Analysis(self.s, self.ctx, name or self.name, self.env, self.kinds)
-        sub.local_funcs, sub.depth = dict(self.local_funcs), self.depth + 1
+        sub.local_funcs, sub.depth, sub.loops = dict(self.local_funcs), self.depth + 1, self.loops
         for i, pat in _params(fn):
             k = (kinds or {}).get(i)
             if pat is not None and pat.type == "identifier":
@@ -811,12 +829,12 @@ class Analysis:
         line = self.line(node)
 
         # callbacks: what their parameters carry
-        cb_taints, cb_kinds = self.callback_context(fn, method, receiver, argv)
+        rtaint = self.expr(receiver) if receiver is not None else None      # once: chains a().b().c() are common
+        cb_taints, cb_kinds = self.callback_context(fn, method, receiver, argv, rtaint)
         label = None
         if argv and argv[0].type == "string" and (cb_kinds or cb_taints):
             what = self.text(argv[0]).strip("'\"`")
             label = f"{method.upper()} {what} handler" if cb_kinds and method else f"'{what}' handler"
-        rtaint = self.expr(receiver) if receiver is not None else None
         taints, cb_returns = [], []
         for i, a in enumerate(argv):
             ua = _unwrap(a)
@@ -837,7 +855,7 @@ class Analysis:
             return source(self.file, line, f"user input: {self.text(node)}")
 
         # sinks (before cleaning: regex.test(input) is a sink even though its result is just a boolean)
-        self.sinks(node, fn, q, method, receiver, argv, taints)
+        self.sinks(node, fn, q, method, receiver, argv, taints, rtaint)
 
         # cleaning
         if q in R.SANITIZERS or method in R.SAFE_METHODS or short in R.SAFE_METHODS:
@@ -847,8 +865,14 @@ class Analysis:
                 t = union(*taints)
                 return t.clean_for(R.SANITIZE_FOR[name]) if t is not None else None
 
-        if q.startswith(("fs.", "child_process.")):
-            return None                                     # file contents and processes: not the user's text
+        if q.startswith(("fs.", "child_process.")) or (R.SINKS.get(q) or (None, None))[0] == "CWE-918":
+            return None                                     # files, processes, network responses: not the user's text
+        summary = self.s.summary_for(q, short, self.file)
+        if summary is None and method is not None and receiver is not None and rtaint is None and \
+                any(h in self.text(receiver).lower() for h in R.RESULT_FROM_ELSEWHERE_HINTS):
+            return None                                     # db.sMembers(key): rows from the database
+        if method in R.METHOD_ARGS and (rtaint is not None or summary is None):
+            return union(rtaint, *(taints[i] for i in R.METHOD_ARGS[method] if i < len(taints)))
 
         # the project's own functions
         summary = self.s.summary_for(q, short, self.file)
@@ -866,7 +890,7 @@ class Analysis:
         # unknown functions and methods: the result carries what went in (strings in, string out)
         return union(rtaint, *taints)
 
-    def callback_context(self, fn, method, receiver, argv):
+    def callback_context(self, fn, method, receiver, argv, rtaint=None):
         """{arg index: {param index: taint}}, {arg index: {param index: kind}} for callbacks in argv."""
         taints, kinds = {}, {}
         funcs = [i for i, a in enumerate(argv) if _unwrap(a) is not None and _unwrap(a).type in _FUNCS]
@@ -898,13 +922,13 @@ class Analysis:
                     n = len(_params(_unwrap(argv[i])))
                     taints[i] = {j: source(self.file, line, f"data from a '{first_str}' event") for j in range(max(n, 1))}
         elif method in ("then", "finally") or method in _ITERATING or method == "reduce":
-            rt = self.expr(receiver) if receiver is not None else None
+            rt = rtaint
             if rt is not None:
                 for i in funcs:
                     taints[i] = {1: rt} if method == "reduce" else {0: rt}
         return taints, kinds
 
-    def sinks(self, node, fn, q, method, receiver, argv, taints):
+    def sinks(self, node, fn, q, method, receiver, argv, taints, rtaint=None):
         def at(i):
             if not argv:
                 return None, None
@@ -955,7 +979,7 @@ class Analysis:
                              at=(where.file, where.line) if where else None)
         if method in ("test", "exec", "match", "matchAll", "replace", "replaceAll", "search", "split"):
             rx = _unwrap(receiver) if method in ("test", "exec") else (_unwrap(argv[0]) if argv else None)
-            subject = (taints[0] if argv else None) if method in ("test", "exec") else rtaint_of(self, receiver)
+            subject = (taints[0] if argv else None) if method in ("test", "exec") else rtaint
             pattern = self.text(rx) if rx is not None and rx.type == "regex" else self.s.regex_literal(self, rx)
             if subject is not None and pattern and re.search(R.NESTED_QUANTIFIER, pattern):
                 self.hit(subject.extend(self.file, self.line(node), f"matched against {pattern}"),
@@ -969,10 +993,12 @@ class Analysis:
                     continue
                 if cond == "start" and not self.taint_at_start(a):
                     continue
-                if cond == "sendfile" and len(argv) > 1 and argv[1].type == "object" and "root" in self.text(argv[1]):
+                if cond == "sendfile" and any(x.type == "object" and re.search(r"\broot\b", self.text(x)) for x in argv[1:]):
                     continue                                # res.sendFile(name, { root }) refuses ../
-                if cond == "html" and _unwrap(a) is not None and _unwrap(a).type in ("object", "array"):
+                if cond in ("html", "markup") and _unwrap(a) is not None and _unwrap(a).type in ("object", "array"):
                     continue                                # objects are sent as JSON
+                if cond == "markup" and "html" not in t.kinds:
+                    continue
                 if cond == "html" and re.search(r"\.(type|contentType)\(\s*['\"`](text|txt|json|text/plain|"
                                                 r"application/json)['\"`]|\.set\(\s*['\"`]content-type['\"`]\s*,\s*['\"`]"
                                                 r"(text/plain|application/json)", self.text(receiver), re.I):
@@ -1023,7 +1049,7 @@ class Analysis:
         line = self.line(node)
         for h in summary.sinks:
             if h.param < len(taints) and (t := taints[h.param]) is not None and h.cwe not in t.safe:
-                inner = t.path + (Step(self.file, line, f"passed to {short}()"),) + h.inner
+                inner = _cap(t.path + (Step(self.file, line, f"passed to {short}()"),) + h.inner)
                 self.hits.append((T(t.labels, inner, t.safe, t.kinds), h.cwe, h.title, h.sink, h.file, h.line, h.col,
                                   h.function))
         out = None
@@ -1216,9 +1242,11 @@ class JSScanner:
                 s = Summary()
                 for t in a.returns:
                     s.returns_from |= {l for l in t.labels}
+                seen = set()
                 for t, cwe, title, sink, file, line, col, func in a.hits:
                     for l in t.labels:
-                        if l.startswith("p"):
+                        if l.startswith("p") and (l, file, line, cwe) not in seen:
+                            seen.add((l, file, line, cwe))
                             s.sinks.append(SinkHit(int(l[1:]), cwe, title, sink, file, line, col, func, t.path))
                 old = self.summaries.get(id(u.node))
                 if old is None or old.signature() != s.signature():
@@ -1251,11 +1279,23 @@ def scan_files(files):
     return JSScanner(parsed).run()
 
 
-def scan_path(path):
-    """Findings for every JavaScript/TypeScript file under path (or path itself)."""
+_TEST_DIRS = {"test", "tests", "__tests__", "__mocks__", "spec", "e2e", "fixtures", "__fixtures__"}
+_TEST_FILE = re.compile(r"\.(test|spec|e2e-spec)\.[cm]?[jt]sx?$")
+
+
+def is_test_code(path) -> bool:
+    """Test files and folders: a test server that echoes req.params isn't something users can reach."""
+    parts = str(path).replace("\\", "/").split("/")
+    return bool(_TEST_FILE.search(parts[-1])) or any(p in _TEST_DIRS for p in parts[:-1])
+
+
+def scan_path(path, include_tests=False):
+    """Findings for every JavaScript/TypeScript file under path (or path itself). Test code is
+    skipped unless include_tests (a single file given directly is always scanned)."""
     from pathlib import Path
     from ..repo.files import is_jsfamily, iter_files, language, read_text
     path = Path(path)
     if path.is_file():
         return scan_files([(path.name, read_text(path))]) if is_jsfamily(language(path)) else []
-    return scan_files([(p, read_text(path / p)) for p in iter_files(path) if is_jsfamily(language(p))])
+    return scan_files([(p, read_text(path / p)) for p in iter_files(path)
+                       if is_jsfamily(language(p)) and (include_tests or not is_test_code(p))])

@@ -215,3 +215,25 @@ def test_pipeline_security_check_covers_javascript(tmp_path):
         ws.write("srv.js", EXPRESS + "app.get('/a', (req, res) => res.json(eval(req.query.x)));\n")
         r = security_check(ws)
     assert r["changed_files"] == ["srv.js"] and len(r["new"]) == 1 and r["new"][0].startswith("CWE-95")
+
+
+def test_found_on_real_projects_without_noise():
+    """From scanning Express's examples and test suite: picking items by index, database results,
+    Node's res.end without HTML, and test code are not findings; reflected HTML is."""
+    code = EXPRESS + ("const db = require('./db');\nconst users = ['a', 'b'];\n"
+                      "app.get('/u/:from-:to', (req, res) => res.send('users ' + users.slice(req.params.from, req.params.to).join(', ')));\n"
+                      "app.get('/s/:q', (req, res) => db.sMembers(req.params.q).then((vals) => res.send(vals)));\n"
+                      "app.get('/e', (req, res) => res.end(JSON.stringify(req.headers)));\n"
+                      "app.get('/h', (req, res) => res.end('<p>' + req.query.q + '</p>'));\n"
+                      "app.get('/r/:sub', (req, res) => res.send('requested ' + req.params.sub));\n")
+    assert cwes(code) == [(8, "CWE-79"), (9, "CWE-79")]
+
+
+def test_test_code_is_skipped_unless_asked(tmp_path):
+    from repopilot.scan.jstaint import is_test_code, scan_path
+    for rel in ("src/app.js", "test/app.test.js", "src/__tests__/a.js", "src/b.spec.ts"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("eval(location.hash)\n")
+    assert [f.file for f in scan_path(tmp_path)] == ["src/app.js"]
+    assert len(scan_path(tmp_path, include_tests=True)) == 4
+    assert is_test_code("tests/x.js") and not is_test_code("src/contest.js") and not is_test_code("latest/x.js")
