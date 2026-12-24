@@ -4,10 +4,11 @@ Python is split along its syntax tree: one chunk per function, per method (named
 Class.method), per small class, plus the module-level code between them. A search result is
 then a whole function, never half of one.
 
-C and C++ are split the same way through tree-sitter (see cfamily.py): functions, methods
-(Class::method, whether written inside the class or out of line), small classes and structs,
-and the code between them (includes, macros, globals). A doc comment right above a definition
-belongs to its chunk. Other files are split into overlapping line windows.
+C, C++, JavaScript and TypeScript are split the same way through tree-sitter (see cfamily.py
+and jsfamily.py): functions, methods (Class::method in C++, Class.method in JS, whether written
+inside the class or out of line), small classes, structs and interfaces, and the code between
+them (includes, imports, macros, globals, route handlers). A doc comment right above a
+definition belongs to its chunk. Other files are split into overlapping line windows.
 """
 import ast
 import re
@@ -16,7 +17,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import cfamily
-from .files import is_cfamily, language, read_text
+from .files import language, read_text, treesitter_module
 
 
 @dataclass
@@ -122,15 +123,20 @@ def _runs(lines, covered, owner_of):
     return out
 
 
-def chunk_cfamily(path, source, max_lines=120, defs=None):
+RECORDS = ("class", "struct", "union", "enum", "interface", "type")
+
+
+def chunk_cfamily(path, source, max_lines=120, defs=None, mod=None):
+    """Chunks for a file in any tree-sitter language (C, C++, JavaScript, TypeScript)."""
+    mod = mod or treesitter_module(language(path)) or cfamily
     if defs is None:
         try:
-            defs = cfamily.definitions(cfamily.parse(path, source))
+            defs = mod.definitions(mod.parse(path, source))
         except cfamily.Unavailable:
             return chunk_text(path, source)
     lines = source.splitlines()
     chunks, covered = [], set()
-    records = [d for d in defs if d.kind in ("class", "struct", "union", "enum")]
+    records = [d for d in defs if d.kind in RECORDS]
     big = []
     for d in records:
         if any(d.start >= o.start and d.end <= o.end for o in records if o is not d and o.end - o.start + 1 <= max_lines):
@@ -175,7 +181,7 @@ def chunk_file(path, text, max_lines=120):
     lang = language(path)
     if lang == "python":
         return chunk_python(path, text, max_lines)
-    if is_cfamily(lang):
+    if treesitter_module(lang):
         return chunk_cfamily(path, text, max_lines)
     return chunk_text(path, text)
 
@@ -187,16 +193,17 @@ def chunk_repo(root, paths, max_lines=120):
     chunks, declared = [], {}
     for path in paths:
         text = read_text(Path(root) / path)
-        if is_cfamily(language(path)):
+        mod = treesitter_module(language(path))
+        if mod:
             try:
-                defs = cfamily.definitions(cfamily.parse(path, text))
+                defs = mod.definitions(mod.parse(path, text))
             except cfamily.Unavailable:
                 defs = None
             if defs is not None:
                 for d in defs:
                     if d.doc and not d.has_body:
                         declared.setdefault(d.name, d.doc)
-                chunks += chunk_cfamily(path, text, max_lines, defs)
+                chunks += chunk_cfamily(path, text, max_lines, defs, mod)
                 continue
         chunks += chunk_file(path, text, max_lines)
     for c in chunks:

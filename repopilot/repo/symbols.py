@@ -10,8 +10,8 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
-from . import cfamily
-from .files import is_cfamily, iter_files, language, read_text
+from . import cfamily, jsfamily
+from .files import is_cfamily, is_jsfamily, iter_files, language, read_text
 
 
 @dataclass
@@ -69,6 +69,17 @@ def analyze_cfamily(path, source):
     return defs, cfamily.names_used(parsed), local
 
 
+def analyze_jsfamily(path, source):
+    """(definitions, names used, local import specifiers) for one JavaScript or TypeScript file."""
+    try:
+        parsed = jsfamily.parse(path, source)
+    except cfamily.Unavailable:
+        return [], set(), []
+    defs = [Definition(path, d.name, d.kind, d.line, d.signature) for d in jsfamily.definitions(parsed)]
+    local = [spec for spec, package in jsfamily.imports(parsed) if not package]
+    return defs, jsfamily.names_used(parsed), local
+
+
 def _short(name: str) -> str:
     return re.split(r"\.|::", name)[-1]
 
@@ -77,7 +88,7 @@ class RepoMap:
     def __init__(self, root):
         self.root = root
         self.defs = defaultdict(list)
-        used_by, included = {}, {}
+        used_by, included, imported = {}, {}, {}
         files = iter_files(root)
         for path in files:
             lang = language(path)
@@ -86,6 +97,13 @@ class RepoMap:
             elif is_cfamily(lang):
                 d, used, incs = analyze_cfamily(path, read_text(f"{root}/{path}"))
                 included[path] = {r for i in incs if (r := cfamily.resolve_include(i, path, files))}
+            elif is_jsfamily(lang):
+                d, used, imps = analyze_jsfamily(path, read_text(f"{root}/{path}"))
+                # a module sees only what it imports; a file with no imports at all is a browser
+                # script that shares globals through <script> tags, so it keeps plain name links
+                resolved = {r for i in imps if (r := jsfamily.resolve_import(i, path, files))}
+                if imps:
+                    included[path] = imported[path] = resolved
             else:
                 continue
             self.defs[path] = d
@@ -110,6 +128,8 @@ class RepoMap:
             ok = allowed.get(p)
             self.links[p] = {o for name in used if name in owner for o in owner[name]
                              if o != p and (ok is None or o in ok)}
+            # a JS import is a dependency even when the names differ (const cache = require('./cache'))
+            self.links[p] |= {o for o in imported.get(p, ()) if o in self.defs and o != p}
         self.rank = self._pagerank()
 
     def _pagerank(self, damping=0.85, iters=30):
@@ -130,9 +150,10 @@ class RepoMap:
         out = []
         for path in sorted(self.rank, key=lambda p: -self.rank[p])[:max_files]:
             out.append(f"{path}:")
-            classes = {d.name for d in self.defs[path] if d.kind in ("class", "struct", "union")}
+            classes = {d.name for d in self.defs[path] if d.kind in ("class", "struct", "union", "interface")}
             for d in self.defs[path]:
-                member = "::" in d.name and d.name.rsplit("::", 1)[0] in classes
+                owner = re.split(r"::|\.(?=[^.]*$)", d.name)[0] if ("::" in d.name or "." in d.name) else None
+                member = owner in classes and not d.signature.startswith(" ")   # Python indents its own
                 out.append(f"  {d.line:>4}: {'    ' if member else ''}{d.signature}")
             if len(out) >= max_lines:
                 break
