@@ -111,7 +111,7 @@ class Agent:
                     bad += 1
                     obs = 'error: reply with one JSON object like {"thought": "...", "tool": "read_file", "args": {"path": "x.py"}}'
                     if bad >= 3:
-                        break
+                        summary = "stopped: 3 replies in a row weren't one JSON action"
                 else:
                     bad = 0
                     tool, args = action.get("tool"), action.get("args") or {}
@@ -139,9 +139,12 @@ class Agent:
                         obs += (f"\nwarning: you already did exactly this {seen[key] - 1} time(s) and got the same "
                                 "result. Repeating it won't help: read the file again, look elsewhere, or change your approach.")
                 if traj:
-                    traj.write(json.dumps({"step": step, "time": round(time.time() - t0, 2),
-                                           "thought": (action or {}).get("thought"), "tool": (action or {}).get("tool"),
-                                           "args": (action or {}).get("args"), "observation": obs[:2000]}) + "\n")
+                    row = {"step": step, "time": round(time.time() - t0, 2),
+                           "thought": (action or {}).get("thought"), "tool": (action or {}).get("tool"),
+                           "args": (action or {}).get("args"), "observation": obs[:2000]}
+                    if not action or "tool" not in action:
+                        row["reply"] = reply[:1500]                  # to see why it wasn't usable
+                    traj.write(json.dumps(row) + "\n")
                 if finished or summary.startswith("stopped:"):
                     break
                 messages.append({"role": "user", "content": f"Observation (step {step}):\n{obs[:cfg.max_observation]}"})

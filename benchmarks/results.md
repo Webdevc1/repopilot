@@ -249,6 +249,7 @@ The resolve rate depends on the connected model. `run_agent_bench.bat` runs all 
 | Model | Resolved (n=1) | Python | C++ | Avg steps | Tokens per task |
 | --- | --- | --- | --- | --- | --- |
 | qwen2.5-coder:7b (Ollama, Q4_K_M, 24k context, RTX 4060 Laptop 8 GB) | **3/16 (19%)** | 3/8 | 0/8 | 20.0 | 77,165 |
+| same model, after the guards below (run 2) | **4/16 (25%)** | 2/8 | 2/8 | 13.1 | 33,570 |
 
 Run on 23 Dec 2026 with `run_agent_bench.bat`: 53 minutes of agent time, with the model fully
 on the GPU (5.9 GB). Solved: paginate-off-by-one, leap-year-century, slugify-punctuation.
@@ -281,3 +282,38 @@ what changes): 33 of its 69 refused edits would now apply, all in cpp-lru-recenc
 mutable-default-tags; the other 36 were real syntax errors and are still refused. All 15 refused
 commands would now run, and 23 of the 26 edits or reads of a file that doesn't exist now name the
 right file.
+
+**Run 2** (24 Dec 2026, same model, tasks and scoring; only the harness changed): **4/16**.
+
+| | Run 1 | Run 2 |
+| --- | --- | --- |
+| Solved | 3/16 | 4/16 |
+| Average steps | 20.0 | 13.1 |
+| Tasks that used all 30 steps | 9 | 2 |
+| Average time per task | 197 s | 79 s |
+| Tokens per task | 77,165 | 33,570 |
+
+Gained cpp-utf8-length and cpp-trim-all-spaces, lost slugify-punctuation. With one attempt per
+task, one task either way is within run-to-run noise, so this run doesn't show that the guards
+solve more tasks. What it does show is that they stop the wasted work: the agent used 60% less
+time and 57% fewer tokens, and only 2 tasks ran out of steps instead of 9. The repeat guard ended
+5 attempts early. The model still started 13 of 16 tasks by editing a file that doesn't exist;
+in 11 of them the error now named the right file.
+
+Two new problems, both visible in the trajectories:
+- **slugify-punctuation**: every line break in the replacement arrived as the two characters `\`
+  and `n` (escaped twice in the JSON), so each attempt was a syntax error. The fix itself was
+  right.
+- **parse-duration-units**: the edit replaced only the `def` line with a whole new function, so the
+  old body stayed below it. The same edit was then applied 4 more times, stacking copies.
+
+**Changes after run 2**: `\n` typed instead of line breaks is converted when the edit fails
+otherwise. An edit whose new text is already in the file is refused as already applied. When the
+old text is a function's first line and the new text is the whole function, the whole function is
+replaced. That happens only when nothing else makes sense: the new body ends in `return` (Python)
+or closes the function's brace (C/C++). Unusable replies are now saved in the trajectory, so the
+next "not JSON" failures can be read.
+
+Replaying run 2's edits through these changes: slugify-punctuation's own edits now pass its hidden
+tests, and the 4 passing tasks still pass. That's 5/16 for the same actions, an estimate until the
+next real run.

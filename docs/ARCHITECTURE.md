@@ -18,7 +18,7 @@
 
 Every part that talks to a model goes through `llm.py`, one small OpenAI-compatible client
 (retries, a disk cache keyed on the full request so re-running an evaluation is free, token
-counts). Tests use `FakeLLM`, which replays scripted replies, so all 87 tests run offline.
+counts). Tests use `FakeLLM`, which replays scripted replies, so all 92 tests run offline.
 
 ## 1. Code search (`repo/`, `search/`)
 
@@ -95,7 +95,12 @@ are accepted, since models write code that way.
   ends the attempt (one model sent the same refused edit 27 times);
 - finishing straight after an edit, without running anything, is refused once;
 - when a test run passes after an edit, the model is reminded that it can finish;
-- `pytest` finding no tests (exit code 5) comes with a hint on how to check the fix instead.
+- `pytest` finding no tests (exit code 5) comes with a hint on how to check the fix instead;
+- an edit whose new text is already in the file is refused, so it can't stack copies of code;
+- line breaks typed as `\n` are converted when the edit fails otherwise;
+- when the old text is a function's first line and the new text is a whole function (its body ends
+  in `return` in Python, or it closes the function's brace in C/C++), the whole function is
+  replaced instead of leaving the old body below the new one.
 
 **Context compaction.** Old tool outputs make up most of the prompt and are rarely needed again.
 Past a size budget, all but the last few are replaced by a one-line stub.
