@@ -237,3 +237,42 @@ def test_test_code_is_skipped_unless_asked(tmp_path):
     assert [f.file for f in scan_path(tmp_path)] == ["src/app.js"]
     assert len(scan_path(tmp_path, include_tests=True)) == 4
     assert is_test_code("tests/x.js") and not is_test_code("src/contest.js") and not is_test_code("latest/x.js")
+
+
+def test_rules_from_scanning_desktop_apps():
+    """From scanning a set of Electron and Node apps: patterns that looked dangerous but weren't."""
+    from repopilot.scan.jsrules import catastrophic
+    # each repeat of (\.[a-z]+)+ must start with a dot, so the regex can't backtrack badly
+    assert not catastrophic(r"/^[a-z0-9-]+(\.[a-z0-9-]+)+$/") and catastrophic(r"/^(\w+\s?)*$/")
+    assert catastrophic(r"/^(a+)+$/") and catastrophic(r"/([0-9]+)+#/")
+    code = ("const { ipcMain, shell } = require('electron');\nconst fs = require('fs');\n"
+            "ipcMain.handle('open', (e, u) => { if (!/^(https?:|mailto:)/i.test(u)) throw new Error('no'); shell.openExternal(u); });\n"
+            "ipcMain.handle('open2', (e, u) => { if (/^javascript:/i.test(u)) return; shell.openExternal(u); });\n"
+            "ipcMain.handle('domain', (e, d) => /^[a-z0-9-]+(\\.[a-z0-9-]+)+$/.test(d));\n"
+            "ipcMain.handle('slow', (e, d) => /^(\\w+\\s?)*$/.test(d));\n")
+    assert cwes(code) == [(4, "CWE-78"), (6, "CWE-1333")]
+
+
+def test_command_line_and_parent_messages():
+    """A CLI writing the file it's told to, or a worker trusting its own parent, isn't a finding;
+    the same argument in a shell command, or a socket message, still is."""
+    code = ("const fs = require('fs');\nconst { execSync } = require('child_process');\n"
+            "const [,, out, mod] = process.argv;\n"
+            "fs.writeFileSync(out, 'x');\nrequire(mod);\n"
+            "execSync('convert ' + out);\n"
+            "process.on('message', (m) => fs.readFileSync(m.file));\n"
+            "const { parentPort } = require('worker_threads');\nparentPort.on('message', (m) => fs.readFileSync(m.file));\n"
+            "const ws = new (require('ws'))('wss://x');\nws.on('message', (m) => fs.readFileSync(String(m)));\n")
+    assert cwes(code) == [(6, "CWE-78"), (11, "CWE-22")]
+
+
+def test_project_html_escapers_and_attributes():
+    """The project's own escapeHtml cleans XSS; one that leaves quotes alone is safe between tags
+    but not inside an attribute."""
+    code = EXPRESS + ("const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));\n"
+                      "function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\"/g, '&quot;'); }\n"
+                      "app.get('/a', (req, res) => res.send(`<b>${esc(req.query.q)}</b>`));\n"
+                      "app.get('/b', (req, res) => res.send(`<a title=\"${esc(req.query.q)}\">x</a>`));\n"
+                      "app.get('/c', (req, res) => res.send('<a title=\"' + esc(req.query.q) + '\">x</a>'));\n"
+                      "app.get('/d', (req, res) => res.send(`<a title=\"${escapeHtml(req.query.q)}\">x</a>`));\n")
+    assert cwes(code) == [(6, "CWE-79"), (7, "CWE-79")]

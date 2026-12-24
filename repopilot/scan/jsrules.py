@@ -4,6 +4,7 @@ Module functions are named by module and function after resolving imports, so
 `const { exec } = require('child_process'); exec(x)` and `import cp from 'node:child_process';
 cp.exec(x)` are both child_process.exec. `node:` prefixes and `fs/promises` are normalized.
 """
+import re
 
 # -- sources --------------------------------------------------------------------------------------
 # <request>.<prop> is user input. A request is a parameter named like one, or the first parameter
@@ -26,6 +27,9 @@ SOURCE_GLOBALS = {"process.argv"}
 # callbacks whose parameters carry data from outside: ws.on('message', data => ...),
 # socket.on('chat', msg => ...), ipcMain.handle('x', (event, arg) => ...), window message events
 EVENT_SOURCES = {"message", "data"}                               # .on('message' | 'data', ...)
+# ...except messages from this program's own parent or worker: process.on('message') in a forked
+# child, parentPort in a worker thread, an Electron utility process's process.parentPort
+INTERNAL_MESSENGERS = {"process", "process.parentPort", "parentPort", "worker_threads.parentPort", "self.parentPort"}
 IPC_RECEIVERS = {"ipcMain"}
 
 # -- sinks ----------------------------------------------------------------------------------------
@@ -96,6 +100,37 @@ MONGO_METHODS = {"find", "findOne", "findOneAndUpdate", "findOneAndDelete", "fin
 # a regex whose repeated group repeats again ((a+)+, (a*)*, (a|aa)+): catastrophic backtracking on
 # crafted input, when it is run on user input
 NESTED_QUANTIFIER = r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]"
+_REPEATED = r"(\[(?:\\.|[^\]\\])*\]|\\[^\d]|\.)[+*{]"
+
+
+def catastrophic(pattern):
+    r"""Does the regex have a repeated group whose own repetition can match its start? (a+)+ can,
+    so one input splits many ways; (\.[a-z]+)+ can't, since each repeat must start with a dot."""
+    for m in re.finditer(NESTED_QUANTIFIER, pattern):
+        body = m.group(0)[1:m.group(0).rindex(")")]
+        body = body[2:] if body.startswith("?:") else body
+        lit = re.match(r"\\([^dDwWsSbB\d])|([^\\\[\](){}.^$|?*+])", body)
+        if lit is None:
+            return True                                     # starts with a class or a group: may overlap
+        ch = lit.group(1) or lit.group(2)
+        if body[lit.end():lit.end() + 1] in ("+", "*", "?", "{"):
+            return True                                     # (a+)+: the first character repeats too
+        for rep in re.finditer(_REPEATED, body[lit.end():]):
+            try:
+                if re.fullmatch(rep.group(1), ch):
+                    return True
+            except re.error:
+                return True
+        if re.search(r"[|]", body):
+            return True                                     # (a|aa)+
+    return False
+
+
+# an escaping helper of the project's own: function escapeHtml(s) { return s.replace(/</g, '&lt;')... }
+ESCAPER_NAME = re.compile(r"^(esc|escape|h)$|^(esc|escape|encode|sanitize)_?(html|xml|attr|text|string|str|for_?html)$"
+                          r"|^html_?(esc|escape|encode)$|^escape\w*$", re.I)
+ESCAPES_LT = re.compile(r"&lt;|&#0*60;|&#x0*3c;", re.I)
+ESCAPES_QUOTE = re.compile(r"&quot;|&#0*34;|&#x0*22;|&#0*39;|&#x0*27;|&apos;", re.I)
 
 # <response>.<method>(...) in a route handler
 RESPONSE_NAMES = {"res", "response", "reply"}
