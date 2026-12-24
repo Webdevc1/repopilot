@@ -101,12 +101,12 @@ NESTED_QUANTIFIER = r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]"
 RESPONSE_NAMES = {"res", "response", "reply"}
 RESPONSE_SINKS = {
     "send": (*_XSS, [0], "html"),
-    "write": (*_XSS, [0], "html"),
-    "end": (*_XSS, [0], "html"),
+    "write": (*_XSS, [0], "markup"),                  # Node's res.write/end set no content type: only
+    "end": (*_XSS, [0], "markup"),                    # when the text is built as HTML (contains a tag)
     "redirect": (*_REDIRECT, [-1], "start"),
     "location": (*_REDIRECT, [0], "start"),
     "sendFile": (*_PATH, [0], "sendfile"),
-    "download": (*_PATH, [0], None),
+    "download": (*_PATH, [0], "sendfile"),
     "render": ("CWE-1336", "Template name from user input", [0], None),
 }
 # <anything>.<method>(...) on an object that looks like a database
@@ -149,6 +149,18 @@ SANITIZE_FOR = {
     "escapeRegExp": {"CWE-1333"}, "_.escapeRegExp": {"CWE-1333"}, "lodash.escapeRegExp": {"CWE-1333"},
     "escape-string-regexp": {"CWE-1333"},
 }
+# string and array methods: which arguments end up in the result (the receiver always does).
+# names.slice(from, to) is the receiver's data, picked by numbers; s.replace(a, b) puts b in.
+METHOD_ARGS = {**{m: () for m in ("slice", "substring", "substr", "at", "charAt", "trim", "trimStart", "trimEnd",
+                                   "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "split",
+                                   "normalize", "repeat", "reverse", "flat", "keys", "values", "entries", "toString",
+                                   "toJSON", "filter", "find", "findLast", "sort", "splice")},
+               "replace": (1,), "replaceAll": (1,), "padStart": (1,), "padEnd": (1,)}
+# results that come from somewhere else, not from what was passed in: a database's rows, a
+# network response, a file's contents
+RESULT_FROM_ELSEWHERE_HINTS = ("db", "pool", "client", "redis", "knex", "sequelize", "prisma", "mongo",
+                               "collection", "model", "repo", "dao", "store", "cache", "conn")
+
 # names of a project's own validation helpers: if (!isSafeName(x)) return  ->  x is clean
 VALIDATOR_PREFIXES = ("isValid", "isSafe", "validate", "isAllowed", "check", "assertValid", "isAlnum",
                       "isAlphanumeric", "isNumeric", "isUuid", "isUUID", "isInteger", "isEmail", "isUrl",
