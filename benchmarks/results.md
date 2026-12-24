@@ -197,6 +197,124 @@ test file `ltests.c`). The rest are macros that take a type, like `cast(lua_Stat
 `#if` inside an initializer list. tree-sitter recovers locally, so the surrounding code is still
 read.
 
+## Scanner on JavaScript and TypeScript: held-out corpus
+
+`python -m repopilot scan-bench --corpus benchmarks/scan_corpus_js --tools eslint,njsscan`
+
+20 labeled vulnerabilities in 15 small programs. They cover plain Node `http`, Express, Electron
+main processes, a browser and socket.io client, a CLI script, and TypeScript with knex and
+Prisma, each with safe look-alikes. Compared with ESLint 9 and eslint-plugin-security 4.2.1
+(recommended rules), and njsscan 1.0.2 (semgrep 1.190). Measured in a Linux VM with Python 3.13
+and tree-sitter 0.27.
+
+| Tool | Findings | Correct | False alarms | Missed | Precision | Recall | F1 | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| RepoPilot, first run | 21 | 19 | 2 | 1 | 0.90 | 0.95 | **0.93** | 0.03s |
+| RepoPilot, after the fixes below | 20 | 20 | 0 | 0 | 1.00 | 1.00 | 1.00 | 0.03s |
+| ESLint security plugin (recommended) | 9 | 6 | 3 | 14 | 0.67 | 0.30 | 0.41 | 0.3s |
+| njsscan (all findings) | 11 | 7 | 4 | 13 | 0.64 | 0.35 | 0.45 | 4.5s |
+| njsscan (errors only) | 8 | 6 | 2 | 14 | 0.75 | 0.30 | 0.43 | 4.4s |
+
+The number to quote is the first run, F1 0.93; after it, the corpus was no longer held out. Its
+three mistakes, and their fixes:
+- `if (url.startsWith('https://')) shell.openExternal(url)` was flagged. That check is the
+  documented safe pattern, so a scheme check now clears URL sinks.
+- `fs.renameSync(req.file.path, ...)` was flagged. multer sets `req.file.path` to its own temp
+  file; only fields like `originalname` come from the user.
+- `fsp.readFile(p)` was missed, where `fsp` is `import { promises as fsp } from 'fs'`. The scanner
+  now treats `fs.promises.x` as `fs.x`.
+
+ESLint's security plugin flags risky constructs (a `child_process` import, a non-literal file
+name), not data flow, and has no rules for SQL, XSS, SSRF or redirects. njsscan has rules for
+most of these classes, but matches patterns within one function, so it misses flows through
+destructuring, helpers in another file, and Electron IPC or socket handlers.
+
+## Scanner on JavaScript and TypeScript: development cases
+
+`python -m repopilot scan-bench --corpus tests/scan_cases_js --tools eslint,njsscan`
+
+| Tool | Findings | Correct | False alarms | Missed | Precision | Recall | F1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| RepoPilot (taint analysis) | 30 | 30 | 0 | 0 | 1.00 | 1.00 | 1.00 |
+| ESLint security plugin (recommended) | 14 | 10 | 4 | 20 | 0.71 | 0.33 | 0.45 |
+| njsscan (all findings) | 21 | 14 | 7 | 13 | 0.67 | 0.57 | 0.61 |
+
+As with the other languages, the scanner was built against these cases.
+
+## Scanner on JavaScript: DVNA and OWASP NodeGoat
+
+`python benchmarks/js_apps.py --dvna <clone> --nodegoat <clone>`
+
+[DVNA](https://github.com/appsecco/dvna) (commit `9ba473a`) and
+[OWASP NodeGoat](https://github.com/OWASP/NodeGoat) (commit `c5cb68a`) are deliberately
+vulnerable Node.js apps, and each documents its vulnerabilities. The ground truth is the 13
+documented ones that live in JavaScript code; `benchmarks/js_apps.py` lists each with the page
+that documents it.
+
+Left out, because no code scanner can see them in a `.js` file:
+- broken authentication and access control;
+- missing logging and CSRF;
+- DVNA's outdated `mathjs`, a dependency problem;
+- XSS in the HTML templates.
+
+| Tool | Documented found | Other findings |
+| --- | --- | --- |
+| RepoPilot, first run | 9/13 | 0 |
+| RepoPilot, after three new rules | **12/13** | 0 |
+| njsscan | 8/13 | 30 |
+| ESLint security plugin | 4/13 | 28 |
+
+The first run missed four. Three were classes the scanner had no rule for, and the rules were
+added after reading these apps' docs:
+- XXE through `libxmljs.parseXmlString(..., { noent: true })`;
+- NoSQL injection through a MongoDB `$where` clause built in a nested arrow function;
+- a regex with nested quantifiers (`/([0-9]+)+#/`) run on user input.
+
+So the 12/13 isn't a held-out number, and the 9/13 is. The one still missed is NodeGoat's log
+injection (CWE-117), which the scanner doesn't model. The other tools' "other findings" weren't
+reviewed; these apps have more problems than their docs list, so some may be real.
+
+**On ordinary code.** To see how noisy it is on projects that aren't built to be vulnerable,
+the scanner ran on [Express](https://github.com/expressjs/express) (`43fca52`),
+[axios](https://github.com/axios/axios) (`c044b62`), [Vue core](https://github.com/vuejs/core)
+(`b39af27`) and [NestJS](https://github.com/nestjs/nest) (`4f555bf`). That's 2,128 JS/TS files,
+after skipping test code.
+- **Findings:** axios, Vue and NestJS 0. Express 5, all in its `examples/` folder: one reflected
+  XSS (`res.send('requested ' + req.params.sub)`) and four redirects to the `Referer` header,
+  which an attacker's page can set.
+- **Speed:** Vue core 5 s, NestJS 4 s.
+
+NestJS's 0 says less than the others: the scanner doesn't model its `@Query()` and `@Body()`
+decorators, so it sees no user input there at all.
+
+The first attempt was much worse:
+- **Out of memory:** a 2,600-line Vue file exhausted memory. Call chains evaluated their
+  receiver up to three times per link, nested loops ran 2^depth times, and paths through
+  recursive helpers grew without end. Each is now done once or capped.
+- **Noise:** 133 findings in Express and axios, 124 of them in test servers that echo
+  `req.params` on purpose. Two more were in Express's examples: a slice of server data picked by
+  user-supplied indexes, and a Redis result treated as user text. Test code is now skipped
+  unless you pass `--include-tests`, `slice` and similar methods keep only the receiver's
+  taint, and database results aren't treated as user text.
+
+## Self-improving search on JavaScript and TypeScript
+
+Same script as for Python and C/C++, on repos cloned from GitHub (commits above).
+
+`python benchmarks/search_improve_demo.py <axios> <vue core> <express>`
+
+| Codebase | Chunks | Questions (train / dev / test) | Test MRR | Test hit@1 | Test recall@5 |
+| --- | --- | --- | --- | --- | --- |
+| axios (JS) | 2,417 | 156 (104 / 26 / 26) | 0.892 -> **0.962** | 81% -> **92%** | 100% -> 100% |
+| Vue core (TS) | 4,366 | 292 (166 / 64 / 62) | 0.753 -> **0.929** | 61% -> **90%** | 92% -> 97% |
+| Express (JS) | 524 | 66 (37 / 17 / 12) | 0.854 -> 0.854 | 75% -> 75% | 100% -> 100% |
+
+The same caveats apply as for C. The gain is the name-match boost being turned off, which is the
+same default fix as before. Docstring questions are easy, and the test splits are small. Express
+documents only 66 definitions in a way this method can use, so its 12 test questions show nothing
+either way. Parsing real code: 147 lines with parse errors in 547,185 lines across the four
+repos.
+
 ## Coding agent
 
 `python -m repopilot bench --suite all --check`: all 16 built-in tasks are valid. Each task's

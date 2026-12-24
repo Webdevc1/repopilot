@@ -18,7 +18,7 @@
 
 Every part that talks to a model goes through `llm.py`, one small OpenAI-compatible client
 (retries, a disk cache keyed on the full request so re-running an evaluation is free, token
-counts). Tests use `FakeLLM`, which replays scripted replies, so all 93 tests run offline.
+counts). Tests use `FakeLLM`, which replays scripted replies, so all 124 tests run offline.
 
 ## 1. Code search (`repo/`, `search/`)
 
@@ -206,3 +206,70 @@ takes the project's test command (`make test`, or `configure && build && test` s
 build-file changes (a test added to `CMakeLists.txt`) along with the hidden tests.
 `benchmarks/juliet.py` scores the scanner on NIST's Juliet suite function by function: a finding
 in a `bad` function is a detection, one in a `good` function is a false alarm.
+
+## 7. JavaScript and TypeScript
+
+**Parsing.** tree-sitter again, with the JavaScript grammar for `.js .mjs .cjs .jsx` and the
+TypeScript one for `.ts .mts .cts`. A `.tsx` file, or a `.ts` file that fails to parse, is tried
+with the TSX grammar. Minified and bundled files (`.min.js`, `.bundle.js`) are skipped. On axios,
+Vue core, Express and NestJS, 147 of 547,185 lines have parse errors (143 of them in NestJS).
+
+**Search and the repo map.** JavaScript has many ways to define a function, and all of these
+become definitions:
+- `function f`, `const f = () =>`, class methods and arrow-function fields (`Router.handle`);
+- `exports.f`, `module.exports = { ... }` and `Foo.prototype.m` (as `Foo.m`);
+- methods of object literals (`api.load`);
+- in TypeScript, interfaces, type aliases, enums and overload signatures.
+
+A JSDoc comment is the definition's docstring, even with a blank line before the code; its
+`@param` tags are dropped. In the repo map, a file links to every module it imports: `import {
+get as fetchJSON } from './http'` renames things, so matching names alone would miss it. Imports
+are resolved the way bundlers do: `./x.js` may be `x.ts`, and a folder means its `index` file.
+Files with no imports (old browser scripts) fall back to linking by name.
+
+**The scanner** follows the same summary-and-fixpoint design, adapted to how JS code is
+written:
+- **Sources.** Request objects in route handlers (`req.query`, `req.body`, Koa's `ctx`), whether
+  the route is on `app`, a `Router` or plain `http.createServer`. NestJS's `@Query()`-style
+  decorators aren't modeled. Also `process.argv`, the browser's `location`, `document.cookie` and
+  `postMessage` data, socket messages, and Electron `ipcMain` handlers (the renderer is
+  untrusted). Fields multer sets itself (`req.file.path`) aren't sources.
+- **Names.** Imports and `require` are resolved, including destructuring, renames and
+  `util.promisify`, so `const { exec: run } = require('node:child_process')` makes `run(cmd)` a
+  `child_process.exec` call.
+- **Sinks.** Each sink lists the argument that matters and when it's dangerous:
+  - `spawn` only when the program itself, or a shell, comes from the user;
+  - SSRF only when the start of the URL does, not a path on a fixed host;
+  - `res.send` only for HTML, not `res.json` or text responses;
+  - database calls only for SQL built by concatenation or a template string, not placeholders;
+  - Mongo queries only for a user-built `$where`.
+  Other sinks: `eval` and `vm`, `fs`, redirects, DOM `innerHTML` and React's
+  `dangerouslySetInnerHTML`, `libxmljs` with entity expansion, `node-serialize`, and regexes with
+  nested quantifiers.
+- **Cleaning** is per weakness. `path.basename` cleans file paths but not SQL; `encodeURIComponent`
+  cleans URLs and HTML, not shell commands. Checks in `if` statements count too: an allow-list
+  `includes`, an anchored regex `test`, a `startsWith('https://')` scheme check, or a project's own
+  `isValid...` helper, when the failing branch returns or throws.
+- **Data flow** goes through callbacks (`.then`, `.map`, event handlers), closures defined in the
+  same function, module-level variables and functions in other files. String methods like `slice`
+  keep only their receiver's taint, so user-chosen indexes into server data aren't flagged.
+- **Electron.** A `BrowserWindow` with `nodeIntegration: true`, `contextIsolation: false` or
+  `webSecurity: false` is CWE-693.
+- **Test code** (`test/`, `__tests__/`, `*.spec.ts` ...) is skipped unless `--include-tests` is
+  passed: test servers echo requests on purpose, and on Express and axios they were nearly all of
+  the noise.
+
+**Keeping it fast.** On a 2,600-line Vue file the first version ran out of memory, so the
+analysis now:
+- evaluates a call's receiver once, because `a.b().c().d()` re-evaluated per link was 3^n;
+- runs a loop body twice only at the outer level, because nested loops ran 2^depth times;
+- caps the length of the paths it records and deduplicates summary sinks, because recursive
+  helpers made them grow without end.
+
+All of Vue core (322 files) now takes 5 s.
+
+**The agent and triage.** Edits to JS/TS files are refused only if they add parse errors, and a
+whole function can be replaced by name (`Class.method`). The sandbox allows `node`, `npm`, `npx`,
+`yarn`, `pnpm`, `tsc`, `jest`, `vitest` and `mocha`. Triage shows the model the enclosing
+function in a `js`/`ts` code block, with advice for each weakness. A proposed fix is accepted only
+if re-scanning a copy of the repo (without `node_modules`) no longer finds the problem.

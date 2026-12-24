@@ -430,9 +430,10 @@ class Scanner:
         return sorted(findings.values(), key=lambda f: (f.file, f.line))
 
 
-def scan(path):
-    """Findings for Python, C/C++ and JavaScript/TypeScript files under path."""
+def scan(path, include_tests=False):
+    """Findings for Python, C/C++ and JavaScript/TypeScript files under path (JS/TS test files
+    are skipped unless include_tests)."""
     from .ctaint import scan_path as scan_c
     from .jstaint import scan_path as scan_js
-    findings = Scanner.from_path(path).run() + scan_c(path) + scan_js(path)
+    findings = Scanner.from_path(path).run() + scan_c(path) + scan_js(path, include_tests=include_tests)
     return sorted(findings, key=lambda f: (f.file, f.line, f.cwe))
