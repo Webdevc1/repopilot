@@ -48,6 +48,9 @@ jobs:
       - name: Scanner vs Flawfinder (held-out C/C++ corpus)
         run: python -m repopilot scan-bench --corpus benchmarks/scan_corpus_c --tools flawfinder
 
+      - name: Scanner on the held-out JavaScript/TypeScript corpus
+        run: python -m repopilot scan-bench --corpus benchmarks/scan_corpus_js --tools none
+
   sandbox:
     # The same task checks, with every command run inside the Docker sandbox image.
     runs-on: ubuntu-latest

@@ -96,7 +96,7 @@ def cmd_scan(a):
     from .scan.sarif import to_sarif
     from .scan.taint import scan
     from .scan.triage import suggest_fix, triage
-    findings = scan(a.path)
+    findings = scan(a.path, include_tests=a.include_tests)
     root = a.path if Path(a.path).is_dir() else str(Path(a.path).parent)
     llm = _llm() if (a.triage or a.fix) else None
     for f in findings:
@@ -183,8 +183,10 @@ def main(argv=None):
     s.set_defaults(fn=cmd_fix)
     s = sub.add_parser("scan", help="find security vulnerabilities"); s.add_argument("path"); s.add_argument("--sarif")
     s.add_argument("--triage", action="store_true"); s.add_argument("--fix", action="store_true")
-    s.add_argument("--fail-on-findings", action="store_true", help="exit 1 if anything is found (for CI)"); s.set_defaults(fn=cmd_scan)
-    s = sub.add_parser("scan-bench", help="precision/recall vs Bandit, Flawfinder and Semgrep")
+    s.add_argument("--fail-on-findings", action="store_true", help="exit 1 if anything is found (for CI)")
+    s.add_argument("--include-tests", action="store_true", help="also scan JavaScript/TypeScript test files")
+    s.set_defaults(fn=cmd_scan)
+    s = sub.add_parser("scan-bench", help="precision/recall vs Bandit, Flawfinder, ESLint, njsscan and Semgrep")
     s.add_argument("--corpus", default="benchmarks/scan_corpus"); s.add_argument("--semgrep-config", default="p/python")
     s.add_argument("--tools", default="bandit,flawfinder,semgrep,eslint,njsscan", help="other tools to compare against (comma-separated, or '')")
     s.set_defaults(fn=cmd_scan_bench)
